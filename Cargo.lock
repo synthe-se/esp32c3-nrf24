@@ -931,8 +931,10 @@ dependencies = [
  "esp-alloc",
  "esp-bootloader-esp-idf",
  "esp-hal",
+ "esp-phy",
  "esp-radio",
  "esp-rtos",
+ "esp-wifi-sys-esp32c3",
 ]
 
 [[package]]

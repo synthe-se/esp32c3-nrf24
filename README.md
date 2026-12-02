@@ -36,8 +36,10 @@ the usual esp-hal `build.rs` (`-Tlinkall.x`).
   Believe a value heard twice.
 - **Loops by itself** (send, listen, send): a frame goes out two rounds after you give it.
 - Up to 4 channels, set at start. 1 Mbit/s only. ESP32-C3 only.
-- Tied to the ROM and `esp-radio` 1.0.0-beta.1: check a new `esp-radio` before upgrading.
-- Above 2483.5 MHz is outside the ISM band in most countries.
+- Pinned to `esp-radio` 1.0.0-beta.1 and its libphy: the hooks rest on them. Check a newer one
+  before upgrading.
+- Licence-exempt devices may use 2400–2483.5 MHz in most countries: above it, check your
+  regulations.
 
 ## Credits
 
