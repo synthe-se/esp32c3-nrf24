@@ -1,0 +1,55 @@
+[package]
+name = "esp32c3-nrf24"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "nRF24L01+-compatible frames on the ESP32-C3's own Bluetooth radio: no nRF24 module, no wiring."
+keywords = ["esp32c3", "nrf24", "shockburst", "radio", "no-std"]
+categories = ["embedded", "no-std"]
+readme = "README.md"
+repository = "https://github.com/synthe-se/esp32c3-nrf24"
+
+[features]
+default = ["esp32c3"]
+# The radio itself. Without it only the frame encoding (`air`) builds, for the host's tests.
+esp32c3 = ["dep:esp-hal", "dep:esp-radio"]
+
+[dependencies]
+# The latest of each (2026-11-24); esp-radio's only release for esp-hal 1.2 is a beta. The ROM
+# hooks' indices were checked with these: a new esp-radio is checked on the bench before it is
+# taken (README, « Versions »).
+esp-hal = { version = "~1.2.2", features = ["esp32c3", "unstable"], optional = true }
+esp-radio = { version = "1.0.0-beta.1", features = ["esp32c3", "ble", "unstable"], optional = true }
+
+# The example's, for the chip only: the host builds none of them for its tests.
+[target.'cfg(target_arch = "riscv32")'.dev-dependencies]
+esp-rtos = { version = "0.4.0", features = ["embassy", "esp32c3", "esp-radio"] }
+esp-alloc = { version = "0.11.0", features = ["esp32c3"] }
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32c3"] }
+embassy-executor = "0.10.0"
+embassy-time = "0.5.0"
+embedded-io-async = "0.7.0"
+critical-section = "1.2.0"
+
+[[example]]
+name = "ping"
+required-features = ["esp32c3"]
+
+[profile.dev]
+# The default debug profile is too slow and too big for the chip.
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = "fat"
+opt-level = "s"
+
+[lints.rust]
+# The controller is driven through its ROM (src/radio.rs): denied everywhere else.
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }

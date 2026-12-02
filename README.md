@@ -1,0 +1,51 @@
+# esp32c3-nrf24
+
+nRF24L01+-compatible frames on the **ESP32-C3's own Bluetooth radio**. No nRF24 module, no
+wiring. A `no_std` Rust crate on `esp-hal` / `esp-radio`.
+
+The C3's Bluetooth controller runs from ROM through a function table in RAM. Hooking that table
+turns it into a raw 1 Mbit/s transceiver that sends nRF24 frames bit-exact, from 2400 up to
+**2525 MHz**, and hears nRF24 devices answer.
+
+Verified with a genuine nRF24L01+ and nRF24-based devices: presence, polling, pairing, channel
+switching.
+
+## Use
+
+```rust
+use esp32c3_nrf24::{Capture, Config, Micros, Next, MAX_PAYLOAD, air::sync_for_payload};
+
+// Called at each window's end, in the radio's interrupt: keep it short.
+fn step(heard: Option<Capture>, now: Micros) -> Next {
+    let mut payload = [0; MAX_PAYLOAD];
+    payload[0] = 42;
+    Next { payload: Some(payload), channel: 76, sync: sync_for_payload([0xC2; 5]) }
+}
+
+let config = Config::new([0xE7; 5], &[76]);
+esp32c3_nrf24::start(&mut ble_connector, &config, step)?;
+```
+
+Full firmware: `examples/ping.rs` (`cargo run --release --example ping`). Your own firmware needs
+the usual esp-hal `build.rs` (`-Tlinkall.x`).
+
+## Limits
+
+- **Sends** fixed-length frames: 5-byte address, 0–32 byte payload, CRC-16, no auto-ack.
+- **Receives two bytes per frame**, the ones after a 4-byte sync word you choose, with no CRC.
+  Believe a value heard twice.
+- **Loops by itself** (send, listen, send): a frame goes out two rounds after you give it.
+- Up to 4 channels, set at start. 1 Mbit/s only. ESP32-C3 only.
+- Tied to the ROM and `esp-radio` 1.0.0-beta.1: check a new `esp-radio` before upgrading.
+- Above 2483.5 MHz is outside the ISM band in most countries.
+
+## Credits
+
+Built on **ESPwn32: Hacking with ESP32 System-on-Chips** (Cayre, Cauquil, Francillon, WOOT 2023):
+[paper](https://wootconference.org/papers/woot23-paper22.pdf) ·
+[code](https://homepages.laas.fr/rcayre/tools/espwn32/). Also
+[RaemondBW/esp32-ant](https://github.com/RaemondBW/esp32-ant), the same idea for ANT.
+
+## License
+
+MIT.

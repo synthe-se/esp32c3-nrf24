@@ -1,0 +1,9 @@
+[build]
+target = "riscv32imc-unknown-none-elf"
+
+[target.riscv32imc-unknown-none-elf]
+runner = "espflash flash --monitor --chip esp32c3"
+
+[alias]
+# The frame encoding is plain Rust: its tests run on the host, without the chip's crates.
+test-host = "test --lib --no-default-features --target aarch64-apple-darwin"

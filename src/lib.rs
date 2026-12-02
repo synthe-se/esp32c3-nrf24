@@ -1,0 +1,114 @@
+//! nRF24L01+-compatible frames on the ESP32-C3's own Bluetooth radio.
+//!
+//! The ESP32-C3's Bluetooth controller is Espressif's, in mask ROM: its link layer is called
+//! through a table of function pointers kept in RAM, and its packet engine is driven by control
+//! structures the CPU can write. Hooking that table (the approach of `ESPwn32`, Cayre, Cauquil and
+//! Francillon, WOOT 2023) turns the controller to the nRF24's format, at 1 Mbit/s, on any
+//! channel from 2400 to 2525 MHz, with no nRF24 module.
+//!
+//! What it does, and does not:
+//!
+//! - **Sends** a fixed-length frame (preamble, 5-byte address, 0 to 32 bytes of payload, CRC-16),
+//!   bit-exact, received by a genuine nRF24L01+ with auto acknowledgement off.
+//! - **Hears two bytes per frame**: the radio keeps, of what it hears, only the two bytes after a
+//!   4-byte sync word of your choice, with no CRC to check them. Choose the sync so those are the
+//!   bytes that matter ([`air::sync_for_payload`] gives the first two payload bytes).
+//! - **Loops by itself**: send, listen a window, send again. At each window's end your [`Step`]
+//!   runs, in the controller's interrupt, and says what the next round sends ([`Next`]). A frame
+//!   written at a window's end goes out two rounds later.
+//!
+//! Start it with [`start`] (feature `esp32c3`, on by default).
+
+#![cfg_attr(not(test), no_std)]
+
+pub mod air;
+#[cfg(feature = "esp32c3")]
+mod radio;
+
+#[cfg(feature = "esp32c3")]
+pub use radio::start;
+
+pub use air::{ADDRESS_LEN, MAX_PAYLOAD};
+
+/// Microseconds since boot.
+pub type Micros = u64;
+
+/// How many channels a loop can move between: each is calibrated before the radio starts.
+pub const MAX_CHANNELS: usize = 4;
+
+/// How the radio is set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config<'a> {
+    /// The address frames are sent to, on-air order (the nRF24's `TX_ADDR` read backwards).
+    pub address: [u8; ADDRESS_LEN],
+    /// The address of the frame sent when [`Next::payload`] is `None`: one no receiver has.
+    pub idle_address: [u8; ADDRESS_LEN],
+    /// The payload's length, fixed for the radio's life: 0 to [`MAX_PAYLOAD`].
+    pub payload_len: u8,
+    /// The nRF24 channels (MHz above 2400, 0 to 125) the loop may use, the first one at start:
+    /// 1 to [`MAX_CHANNELS`].
+    pub channels: &'a [u8],
+    /// The sync word listened for at start, first on air first.
+    pub sync: [u8; 4],
+    /// The core's receive window setting (`RXWINCNTL`). `0x8004` listened ~1.6 ms after each
+    /// frame on the bench; an empty window lasted ~11 ms whatever the setting.
+    pub rx_window: u16,
+    /// Weaker than this (dBm), what a window kept is dropped as noise.
+    pub rssi_floor: i8,
+}
+
+impl Config<'_> {
+    /// Defaults around an address: an idle address of `0x55`s, an 8-byte payload, listening for
+    /// the first two payload bytes of frames to that same address.
+    #[must_use]
+    pub const fn new(address: [u8; ADDRESS_LEN], channels: &[u8]) -> Config<'_> {
+        Config {
+            address,
+            idle_address: [0x55; ADDRESS_LEN],
+            payload_len: 8,
+            channels,
+            sync: air::sync_for_payload(address),
+            rx_window: 0x8004,
+            rssi_floor: -90,
+        }
+    }
+}
+
+/// The two bytes a window kept after the sync word, in air order, and the signal's strength.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capture {
+    /// The two bytes.
+    pub bytes: [u8; 2],
+    /// The received strength, dBm.
+    pub rssi: i8,
+}
+
+/// What the next round of the loop does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Next {
+    /// The payload it sends (its first [`Config::payload_len`] bytes), or none: the radio then
+    /// sends a frame to [`Config::idle_address`].
+    pub payload: Option<[u8; MAX_PAYLOAD]>,
+    /// The channel, one of [`Config::channels`]; any other keeps the current one.
+    pub channel: u8,
+    /// What the receiver syncs on, first on air first. A change restarts the radio's event,
+    /// which costs 2 to 6 ms: keep it steady when you can.
+    pub sync: [u8; 4],
+}
+
+/// The step the radio calls at each window's end, in its interrupt.
+///
+/// It takes what the window kept (if anything) and the time, and says what the next round
+/// sends. It runs in an interrupt: no blocking, no allocation, keep it short.
+pub type Step = fn(Option<Capture>, Micros) -> Next;
+
+/// What went wrong while the radio started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The configuration is out of bounds (payload length, channels).
+    Config,
+    /// The radio already runs: [`start`] succeeds once per boot.
+    AlreadyStarted,
+    /// A controller command (its HCI opcode) did not complete, or completed with this status.
+    Command(u16, Option<u8>),
+}
