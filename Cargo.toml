@@ -16,8 +16,8 @@ default = ["esp32c3"]
 esp32c3 = ["dep:esp-hal", "dep:esp-radio", "dep:esp-phy", "dep:esp-wifi-sys-esp32c3"]
 
 [dependencies]
-# The latest of each (2026-11-24); esp-radio's only release for esp-hal 1.2 is a beta.
-esp-hal = { version = "~1.2.2", features = ["esp32c3", "unstable"], optional = true }
+# The latest of each (2026-12-02); esp-radio's only release for esp-hal 1.2 is a beta.
+esp-hal = { version = "~1.2.3", features = ["esp32c3", "unstable"], optional = true }
 # Pinned exactly: the hooks rest on the controller and libphy these ship (the libphy blob is in
 # esp-wifi-sys-esp32c3, pulled by esp-phy). A newer one is checked on a bench before it is taken.
 esp-radio = { version = "=1.0.0-beta.1", features = ["esp32c3", "ble", "unstable"], optional = true }
@@ -30,7 +30,7 @@ esp-rtos = { version = "0.4.0", features = ["embassy", "esp32c3", "esp-radio"] }
 esp-alloc = { version = "0.11.0", features = ["esp32c3"] }
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32c3"] }
 embassy-executor = "0.10.0"
-embassy-time = "0.5.0"
+embassy-time = "0.5.1"
 embedded-io-async = "0.7.0"
 critical-section = "1.2.0"
 
