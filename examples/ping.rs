@@ -60,11 +60,7 @@ fn step(heard: Option<Capture>, _now: Micros) -> Next {
     });
     let mut payload = [0_u8; MAX_PAYLOAD];
     payload[..4].copy_from_slice(&count.to_be_bytes());
-    Next {
-        payload: Some(payload),
-        channel: CHANNEL,
-        sync: sync_for_payload(FROM_PEER),
-    }
+    Next::new(Some(payload), CHANNEL, sync_for_payload(FROM_PEER))
 }
 
 fn hex(byte: u8) -> [u8; 2] {
@@ -88,7 +84,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     config.sync = sync_for_payload(FROM_PEER);
     let mut ble = BleConnector::new(peripherals.BT, esp_radio::ble::Config::default())
         .expect("the Bluetooth controller");
-    if esp32c3_nrf24::start(&mut ble, &config, step).is_err() {
+    // SAFETY: an ESP32-C3, `ble` its controller's HCI just made, used for nothing else.
+    #[expect(unsafe_code, reason = "start's contract, kept above")]
+    let started = unsafe { esp32c3_nrf24::start(&mut ble, &config, step) };
+    if started.is_err() {
         let _ = usb.write_all(b"the radio did not start\r\n").await;
     }
 

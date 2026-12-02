@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # rust-toolchain.toml brings stable, rustfmt, clippy and the chip's target.
+      - run: rustup show
+      - run: cargo fmt --check
+      # The frame encoding, on the host (the `test-host` alias names a Mac's target).
+      - run: cargo test --lib --no-default-features --target x86_64-unknown-linux-gnu
+      - run: cargo clippy --lib --examples -- -D warnings
+      - run: cargo build --release --example ping
+      - run: cargo doc --no-deps
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.95 --profile minimal --target riscv32imc-unknown-none-elf
+      - run: cargo +1.95 check --lib

@@ -1,5 +1,9 @@
 # esp32c3-nrf24
 
+[![crates.io](https://img.shields.io/crates/v/esp32c3-nrf24.svg)](https://crates.io/crates/esp32c3-nrf24)
+[![docs.rs](https://docs.rs/esp32c3-nrf24/badge.svg)](https://docs.rs/esp32c3-nrf24)
+[![CI](https://github.com/synthe-se/esp32c3-nrf24/actions/workflows/ci.yml/badge.svg)](https://github.com/synthe-se/esp32c3-nrf24/actions/workflows/ci.yml)
+
 nRF24L01+-compatible frames on the **ESP32-C3's own Bluetooth radio**. No nRF24 module, no
 wiring. A `no_std` Rust crate on `esp-hal`, with the `esp-radio` of your choice.
 
@@ -19,11 +23,12 @@ use esp32c3_nrf24::{Capture, Config, Micros, Next, MAX_PAYLOAD, air::sync_for_pa
 fn step(heard: Option<Capture>, now: Micros) -> Next {
     let mut payload = [0; MAX_PAYLOAD];
     payload[0] = 42;
-    Next { payload: Some(payload), channel: 76, sync: sync_for_payload([0xC2; 5]) }
+    Next::new(Some(payload), 76, sync_for_payload([0xC2; 5]))
 }
 
 let config = Config::new([0xE7; 5], &[76]);
-esp32c3_nrf24::start(&mut ble_connector, &config, step)?;
+// SAFETY: an ESP32-C3, its controller's HCI freshly made, used for nothing else.
+unsafe { esp32c3_nrf24::start(&mut ble_connector, &config, step)? };
 ```
 
 Full firmware: `examples/ping.rs` (`cargo run --release --example ping`). Your own firmware needs
@@ -39,6 +44,8 @@ the usual esp-hal `build.rs` (`-Tlinkall.x`).
 - `start` checks the controller and libphy first, and refuses with `UnknownController` or
   `UnknownPhy` rather than crash. Checked: libphy 1235 (`esp-radio` 1.0.0-beta.1). Feature
   `unchecked-phy` lets a newer libphy through, at your own risk.
+- Checked on an ESP32-C3 revision v0.4. The ROM differs between revisions: on one whose link
+  layer is not the one hooked here, `start` should refuse with `UnknownController`.
 - Licence-exempt devices may use 2400–2483.5 MHz in most countries: above it, check your
   regulations.
 
@@ -51,4 +58,5 @@ Built on **ESPwn32: Hacking with ESP32 System-on-Chips** (Cayre, Cauquil, Franci
 
 ## License
 
-MIT.
+MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT),
+[LICENSE-APACHE](LICENSE-APACHE)).

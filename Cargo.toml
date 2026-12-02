@@ -1,9 +1,10 @@
 [package]
 name = "esp32c3-nrf24"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.100"
-license = "MIT"
+# esp-hal's own floor.
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
 description = "nRF24L01+-compatible frames on the ESP32-C3's own Bluetooth radio: no nRF24 module, no wiring."
 keywords = ["esp32c3", "nrf24", "shockburst", "radio", "no-std"]
 categories = ["embedded", "no-std"]
@@ -25,7 +26,8 @@ unchecked-phy = []
 [dependencies]
 # The latest of each (2026-12-02). No esp-radio here: the firmware brings its own, and start()
 # checks at run time that its controller and libphy are ones this crate knows.
-esp-hal = { version = "1.2.3", features = ["esp32c3", "unstable"], optional = true }
+# No `unstable` here: esp-hal asks libraries not to turn it on, and nothing below needs it.
+esp-hal = { version = "1.2.3", features = ["esp32c3"], optional = true }
 embedded-io = { version = "0.7", optional = true }
 
 # The example's, for the chip only: the host builds none of them for its tests.

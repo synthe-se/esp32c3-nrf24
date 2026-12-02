@@ -175,16 +175,19 @@ static BANDS: [Shared<Band>; MAX_CHANNELS] = [const { Shared::new(NO_BAND) }; MA
 static EVENT_HS: Shared<u32> = Shared::new(0);
 static EVENT_US: Shared<u64> = Shared::new(0);
 static LAST_DESC: Shared<[[u32; 5]; 8]> = Shared::new([[0; 5]; 8]);
-static OLD: Shared<[usize; 4]> = Shared::new([0; 4]);
+static OLD: Shared<[Option<Hook>; 4]> = Shared::new([None; 4]);
 static ERRORS: Shared<u32> = Shared::new(0);
 
 type Hook = extern "C" fn(u32, u32, u32, u32, u32, u32) -> u32;
 
-fn old(slot: usize) -> Hook {
-    let address = OLD.get().get(slot).copied().unwrap_or(0);
-    // SAFETY: the slot holds the table's entry saved by `hook` before ours replaced it, the
-    // controller's own function with this signature (all take at most six register words).
-    unsafe { core::mem::transmute::<usize, Hook>(address) }
+/// The controller's own function a hook stands in front of, called with the hook's arguments:
+/// the table's entry `hook` saved in `slot` (0 were there none, which `start` rules out).
+fn old(slot: usize, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) -> u32 {
+    OLD.get()
+        .get(slot)
+        .copied()
+        .flatten()
+        .map_or(0, |function| function(a0, a1, a2, a3, a4, a5))
 }
 
 fn em(offset: u16) -> *mut u8 {
@@ -312,7 +315,7 @@ extern "C" fn freq2chnl_hook(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u3
             }
         }
     }
-    old(1)(a0, a1, a2, a3, a4, a5)
+    old(1, a0, a1, a2, a3, a4, a5)
 }
 
 /// `r_lld_test_evt_start_cbk`: each event of the test, as the link layer programs it.
@@ -326,7 +329,7 @@ extern "C" fn evt_start_hook(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u3
             EVENT_US.set(now());
         }
     }
-    let result = old(0)(a0, a1, a2, a3, a4, a5);
+    let result = old(0, a0, a1, a2, a3, a4, a5);
     if RX_TEST.get() {
         for (at, byte) in SYNC.get().into_iter().enumerate() {
             cs_write(CS_SYNC + at, byte.reverse_bits());
@@ -354,7 +357,7 @@ extern "C" fn rx_isr_hook(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) 
     if let Some(step) = STEP.get() {
         apply(step(heard, now()));
     }
-    old(2)(a0, a1, a2, a3, a4, a5)
+    old(2, a0, a1, a2, a3, a4, a5)
 }
 
 /// The receive descriptor finished since the last window, if any, read once: a finished
@@ -429,7 +432,7 @@ extern "C" fn insert_hook(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) 
             write_volatile((a0 as *mut u16).add(10), 0);
         }
     }
-    old(3)(a0, a1, a2, a3, a4, a5)
+    old(3, a0, a1, a2, a3, a4, a5)
 }
 
 /// `r_rwble_isr`'s error handler, which the controller leaves empty (it asserts): counted,
@@ -446,12 +449,14 @@ fn table() -> *mut *const () {
 }
 
 fn hook(index: usize, slot: usize, function: *const ()) {
-    // SAFETY: an index inside the table (738 entries); the saved entry is called by ours.
+    // SAFETY: an index inside the table (738 entries); the saved entry is the controller's own
+    // function, which takes at most six register words (or null, which becomes `None`), and is
+    // called by ours.
     unsafe {
         let entry = table().add(index);
         let mut saved = OLD.get();
         if let Some(saved) = saved.get_mut(slot) {
-            *saved = *entry as usize;
+            *saved = core::mem::transmute::<*const (), Option<Hook>>(*entry);
         }
         OLD.set(saved);
         *entry = function;
@@ -558,13 +563,26 @@ fn configure(config: &Config<'_>) -> Result<(), Fault> {
 /// format: from then on `step` decides every round, in the controller's interrupt. Once per
 /// boot: the hooks stay in for the chip's life. A start that failed may be tried again.
 ///
-/// `ble` is the controller's HCI, used for nothing else: esp-radio's `BleConnector`, freshly
-/// made. Its `read` must return 0 at once when nothing is waiting, as `BleConnector`'s does.
+/// `ble` is the controller's HCI: esp-radio's `BleConnector`, freshly made. Its `read` must
+/// return 0 at once when nothing is waiting, as `BleConnector`'s does.
+///
+/// # Safety
+/// `start` writes to the Bluetooth controller's memory and registers, which `ble` stands for
+/// but cannot prove:
+///
+/// - the chip is an ESP32-C3 whose Bluetooth controller is initialised and running, and `ble`
+///   is its HCI (holding esp-radio's `BleConnector` is that);
+/// - the controller is used for nothing else, before or after: no advertising, no scan, no
+///   connection, no other HCI traffic, for the chip's life.
 ///
 /// # Errors
 /// When the configuration is out of bounds, the radio already started, the controller or
 /// libphy is not one this crate knows, or a controller command fails.
-pub fn start<H: Read + Write>(ble: &mut H, config: &Config<'_>, step: Step) -> Result<(), Fault> {
+pub unsafe fn start<H: Read + Write>(
+    ble: &mut H,
+    config: &Config<'_>,
+    step: Step,
+) -> Result<(), Fault> {
     if STEP.get().is_some() {
         return Err(Fault::AlreadyStarted);
     }

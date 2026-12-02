@@ -36,8 +36,9 @@ pub type Micros = u64;
 /// How many channels a loop can move between: each is calibrated before the radio starts.
 pub const MAX_CHANNELS: usize = 4;
 
-/// How the radio is set up.
+/// How the radio is set up: made by [`Config::new`], then its fields changed as needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Config<'a> {
     /// The address frames are sent to, on-air order (the nRF24's `TX_ADDR` read backwards).
     pub address: [u8; ADDRESS_LEN],
@@ -83,8 +84,9 @@ pub struct Capture {
     pub rssi: i8,
 }
 
-/// What the next round of the loop does.
+/// What the next round of the loop does: made by [`Next::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Next {
     /// The payload it sends (its first [`Config::payload_len`] bytes), or none: the radio then
     /// sends a frame to [`Config::idle_address`].
@@ -96,14 +98,31 @@ pub struct Next {
     pub sync: [u8; 4],
 }
 
+impl Next {
+    /// The next round: `payload` sent (or the idle frame), on `channel`, listening for `sync`.
+    #[must_use]
+    pub const fn new(payload: Option<[u8; MAX_PAYLOAD]>, channel: u8, sync: [u8; 4]) -> Self {
+        Self {
+            payload,
+            channel,
+            sync,
+        }
+    }
+}
+
 /// The step the radio calls at each window's end, in its interrupt.
 ///
 /// It takes what the window kept (if anything) and the time, and says what the next round
 /// sends. It runs in an interrupt: no blocking, no allocation, keep it short.
+///
+/// A plain function, not a closure: the controller's interrupt calls it for the chip's life,
+/// so it can borrow nothing. What it shares with the rest of the firmware lives in statics
+/// (`critical_section::Mutex`, as in `examples/ping.rs`).
 pub type Step = fn(Option<Capture>, Micros) -> Next;
 
 /// What went wrong while the radio started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Fault {
     /// The configuration is out of bounds (payload length, channels).
     Config,
@@ -118,3 +137,27 @@ pub enum Fault {
     /// A controller command (its HCI opcode) did not complete, or completed with this status.
     Command(u16, Option<u8>),
 }
+
+impl core::fmt::Display for Fault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Config => f.write_str("the configuration is out of bounds"),
+            Self::AlreadyStarted => f.write_str("the radio already runs"),
+            Self::UnknownController => {
+                f.write_str("the link layer's table does not hold the ROM's functions")
+            }
+            Self::UnknownPhy => f.write_str("libphy is not a version checked on a bench"),
+            Self::Command(opcode, Some(status)) => {
+                write!(
+                    f,
+                    "controller command {opcode:#06x} failed with status {status:#04x}"
+                )
+            }
+            Self::Command(opcode, None) => {
+                write!(f, "controller command {opcode:#06x} did not complete")
+            }
+        }
+    }
+}
+
+impl core::error::Error for Fault {}
