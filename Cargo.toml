@@ -10,22 +10,28 @@ categories = ["embedded", "no-std"]
 readme = "README.md"
 repository = "https://github.com/synthe-se/esp32c3-nrf24"
 
+[package.metadata.docs.rs]
+# The radio builds for the chip only: docs.rs documents it there.
+default-target = "riscv32imc-unknown-none-elf"
+targets = ["riscv32imc-unknown-none-elf"]
+
 [features]
 default = ["esp32c3"]
 # The radio itself. Without it only the frame encoding (`air`) builds, for the host's tests.
-esp32c3 = ["dep:esp-hal", "dep:esp-radio", "dep:esp-phy", "dep:esp-wifi-sys-esp32c3"]
+esp32c3 = ["dep:esp-hal", "dep:embedded-io"]
+# Lets a libphy not yet checked on a bench through (README, « Limits »): at your own risk.
+unchecked-phy = []
 
 [dependencies]
-# The latest of each (2026-12-02); esp-radio's only release for esp-hal 1.2 is a beta.
-esp-hal = { version = "~1.2.3", features = ["esp32c3", "unstable"], optional = true }
-# Pinned exactly: the hooks rest on the controller and libphy these ship (the libphy blob is in
-# esp-wifi-sys-esp32c3, pulled by esp-phy). A newer one is checked on a bench before it is taken.
-esp-radio = { version = "=1.0.0-beta.1", features = ["esp32c3", "ble", "unstable"], optional = true }
-esp-phy = { version = "=0.3.0", optional = true }
-esp-wifi-sys-esp32c3 = { version = "=0.3.0", optional = true }
+# The latest of each (2026-12-02). No esp-radio here: the firmware brings its own, and start()
+# checks at run time that its controller and libphy are ones this crate knows.
+esp-hal = { version = "1.2.3", features = ["esp32c3", "unstable"], optional = true }
+embedded-io = { version = "0.7", optional = true }
 
 # The example's, for the chip only: the host builds none of them for its tests.
 [target.'cfg(target_arch = "riscv32")'.dev-dependencies]
+# esp-radio's only release for esp-hal 1.2 is a beta.
+esp-radio = { version = "1.0.0-beta.1", features = ["esp32c3", "ble", "unstable"] }
 esp-rtos = { version = "0.4.0", features = ["embassy", "esp32c3", "esp-radio"] }
 esp-alloc = { version = "0.11.0", features = ["esp32c3"] }
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32c3"] }

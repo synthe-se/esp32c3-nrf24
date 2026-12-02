@@ -34,7 +34,7 @@
 use core::cell::UnsafeCell;
 use core::ptr::{read_volatile, write_volatile};
 
-use esp_radio::ble::controller::BleConnector;
+use embedded_io::{Read, Write};
 
 use crate::air::{ADDRESS_LEN, Frame, MAX_FRAME, MAX_PAYLOAD};
 use crate::{Capture, Config, Fault, MAX_CHANNELS, Micros, Next, Step};
@@ -42,6 +42,13 @@ use crate::{Capture, Config, Fault, MAX_CHANNELS, Micros, Next, Step};
 // ---------------------------------------------------------------- the ROM and libphy
 
 unsafe extern "C" {
+    /// The ROM's own link-layer functions the hooks stand in front of, at fixed addresses.
+    fn r_lld_test_evt_start_cbk();
+    fn r_lld_test_freq2chnl();
+    fn r_lld_test_rx_isr();
+    fn r_sch_arb_insert();
+    /// libphy's version, « number,hash,date,time ».
+    fn get_phy_version_str() -> *const u8;
     /// The link layer's function table (a pointer to it, in the ROM's data).
     static mut r_ip_funcs_p: *mut *const ();
     /// The LE test's scheduling element.
@@ -453,8 +460,45 @@ fn hook(index: usize, slot: usize, function: *const ()) {
 
 // ---------------------------------------------------------------- the controller's commands
 
+/// The libphy versions checked on a bench: the first field of `get_phy_version_str`.
+const KNOWN_PHY: &[&str] = &["1235"];
+
+/// The controller and libphy as this crate knows them, before anything is hooked: each table
+/// entry hooked still the ROM's own function (an esp-radio that patched one would be hooked
+/// wrong), and a libphy whose frequency memory was checked.
+fn known_controller() -> Result<(), Fault> {
+    let expected: [(usize, usize); 4] = [
+        (
+            IPF_EVT_START,
+            r_lld_test_evt_start_cbk as *const () as usize,
+        ),
+        (IPF_FREQ2CHNL, r_lld_test_freq2chnl as *const () as usize),
+        (IPF_RX_ISR, r_lld_test_rx_isr as *const () as usize),
+        (IPF_INSERT, r_sch_arb_insert as *const () as usize),
+    ];
+    for (index, function) in expected {
+        // SAFETY: an index inside the table (738 entries), read only.
+        let entry = unsafe { read_volatile(table().add(index)) } as usize;
+        if entry != function {
+            return Err(Fault::UnknownController);
+        }
+    }
+    // SAFETY: libphy's version, a static NUL-terminated string.
+    let version = unsafe { core::ffi::CStr::from_ptr(get_phy_version_str().cast()) };
+    let number = version
+        .to_bytes()
+        .split(|&b| b == b',')
+        .next()
+        .unwrap_or_default();
+    if cfg!(feature = "unchecked-phy") || KNOWN_PHY.iter().any(|known| known.as_bytes() == number) {
+        Ok(())
+    } else {
+        Err(Fault::UnknownPhy)
+    }
+}
+
 /// One HCI command, waited for 50 ms at most (start-up only).
-fn command(ble: &mut BleConnector<'_>, packet: &[u8], opcode: u16) -> Result<(), Fault> {
+fn command<H: Read + Write>(ble: &mut H, packet: &[u8], opcode: u16) -> Result<(), Fault> {
     let _ = ble.write(packet);
     let start = now();
     let mut buffer = [0_u8; 64];
@@ -514,14 +558,19 @@ fn configure(config: &Config<'_>) -> Result<(), Fault> {
 /// format: from then on `step` decides every round, in the controller's interrupt. Once per
 /// boot: the hooks stay in for the chip's life. A start that failed may be tried again.
 ///
-/// `ble` is a fresh `esp-radio` connector, used for nothing else.
+/// `ble` is the controller's HCI, used for nothing else: esp-radio's `BleConnector`, freshly
+/// made. Its `read` must return 0 at once when nothing is waiting, as `BleConnector`'s does.
 ///
 /// # Errors
-/// When the configuration is out of bounds, the radio already started, or a controller command
-/// fails.
-pub fn start(ble: &mut BleConnector<'_>, config: &Config<'_>, step: Step) -> Result<(), Fault> {
+/// When the configuration is out of bounds, the radio already started, the controller or
+/// libphy is not one this crate knows, or a controller command fails.
+pub fn start<H: Read + Write>(ble: &mut H, config: &Config<'_>, step: Step) -> Result<(), Fault> {
     if STEP.get().is_some() {
         return Err(Fault::AlreadyStarted);
+    }
+    // Before anything is touched; once hooked, the table holds ours.
+    if !HOOKED.get() {
+        known_controller()?;
     }
     RX_TEST.set(false);
     WANT_TX.set(false);

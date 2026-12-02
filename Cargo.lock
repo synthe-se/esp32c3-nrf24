@@ -917,14 +917,13 @@ dependencies = [
  "critical-section",
  "embassy-executor",
  "embassy-time",
+ "embedded-io 0.7.1",
  "embedded-io-async 0.7.0",
  "esp-alloc",
  "esp-bootloader-esp-idf",
  "esp-hal",
- "esp-phy",
  "esp-radio",
  "esp-rtos",
- "esp-wifi-sys-esp32c3",
 ]
 
 [[package]]

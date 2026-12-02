@@ -1,7 +1,7 @@
 # esp32c3-nrf24
 
 nRF24L01+-compatible frames on the **ESP32-C3's own Bluetooth radio**. No nRF24 module, no
-wiring. A `no_std` Rust crate on `esp-hal` / `esp-radio`.
+wiring. A `no_std` Rust crate on `esp-hal`, with the `esp-radio` of your choice.
 
 The C3's Bluetooth controller runs from ROM through a function table in RAM. Hooking that table
 turns it into a raw 1 Mbit/s transceiver that sends nRF24 frames bit-exact, from 2400 up to
@@ -36,8 +36,9 @@ the usual esp-hal `build.rs` (`-Tlinkall.x`).
   Believe a value heard twice.
 - **Loops by itself** (send, listen, send): a frame goes out two rounds after you give it.
 - Up to 4 channels, set at start. 1 Mbit/s only. ESP32-C3 only.
-- Pinned to `esp-radio` 1.0.0-beta.1 and its libphy: the hooks rest on them. Check a newer one
-  before upgrading.
+- `start` checks the controller and libphy first, and refuses with `UnknownController` or
+  `UnknownPhy` rather than crash. Checked: libphy 1235 (`esp-radio` 1.0.0-beta.1). Feature
+  `unchecked-phy` lets a newer libphy through, at your own risk.
 - Licence-exempt devices may use 2400–2483.5 MHz in most countries: above it, check your
   regulations.
 

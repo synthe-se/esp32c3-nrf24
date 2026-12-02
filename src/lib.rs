@@ -109,6 +109,12 @@ pub enum Fault {
     Config,
     /// The radio already runs: [`start`] succeeds once per boot.
     AlreadyStarted,
+    /// The link layer's table does not hold the ROM functions this crate hooks: an esp-radio
+    /// that patched them. Nothing was changed.
+    UnknownController,
+    /// libphy is not a version checked on a bench (feature `unchecked-phy` lets it through).
+    /// Nothing was changed.
+    UnknownPhy,
     /// A controller command (its HCI opcode) did not complete, or completed with this status.
     Command(u16, Option<u8>),
 }
