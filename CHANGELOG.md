@@ -21,7 +21,7 @@
 - `Fault::NotStarted`.
 - `air`: `Packet`, `Control`, `Crc`, `Rate`, `Frame::build`, `Frame::end_aligned`, `Layout`
   (listening sync, decoding), `Decoded`, `answer`, `answer_lead_us`, `ack_sync`, `pid_at`,
-  `STATIC_LENGTH_FIELD`.
+  `fold_into_core_crc`, `core_crc_start`, `STATIC_LENGTH_FIELD`.
 
 ### Changed
 
@@ -34,6 +34,20 @@
   this core are no longer set.
 - A sending event asked to stop is asked again at each window's end: the core drops an abort
   it cannot take at once, and the event could run on for good.
+- Frames a transmitter sends end where the core stops: their last three bytes are the
+  core's own CRC-24 (`air::fold_into_core_crc`), so the acknowledgement comes 24 bits sooner
+  after the core turns to listening. Acknowledgement payloads are now heard at 2 Mbit/s and
+  after 3- and 4-byte addresses (length and first byte), caught at once instead of about
+  every other time.
+- A receiver stops listening as soon as it heard a frame, processes it once the event ended,
+  and runs its reception path from RAM: it answers 2.5 to 3.5 ms after the first frame
+  instead of 4 to 5 (on the bench at `ARD` 250 µs, the 5th retransmission instead of the 9th).
+- `stop` asks the core again at each window's end to end its event while the test ends: the
+  ROM's own abort could be dropped, and a transmitter's `stop` then went unanswered (once in
+  four on the bench).
+- `air::answer` and decoding are faster (one pass over the frame's words); the listening sync takes the 0x33
+  length field of static payloads into account, and prefers the shortest receptions among
+  those that keep every frame whole.
 
 ## 0.2.0 (2026-12-02)
 

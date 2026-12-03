@@ -56,15 +56,16 @@ the usual esp-hal `build.rs` (`-Tlinkall.x`). `stop` gives the controller back t
 
 The Bluetooth radio is not an nRF24; `esb`'s documentation lists every difference. The main ones:
 
-- **A receiver acknowledges the transmitter's first retransmission**, 4 to 5 ms after the first
-  frame (it cannot turn round in 130 µs): give the nRF24 transmitter `ARC` 15. The nRF24's
-  defaults (3 retries, 250 µs) are not enough.
+- **A receiver acknowledges a retransmission**, 2.5 to 3.5 ms after the first frame (it cannot
+  turn round in 130 µs): give the nRF24 transmitter `ARC` 15. The nRF24's defaults (3 retries,
+  250 µs) are not enough.
 - Past 8 bytes of payload, a packet the receiver hears only in the transmitter's last retries
   (it started late, say) can leave the next one acknowledged but not received, unless the
   payload's last 16 bytes differ from packet to packet.
 - One address, one pipe. 5-byte addresses hear every frame; with 4 bytes a few kinds of frame
   are cut, with 3 bytes the payload's first bits decide.
-- A transmitter learns an acknowledgement payload's length and first byte only.
+- A transmitter learns an acknowledgement payload's length and first byte only; after a 3-byte
+  address whose first two bits differ, it hears no acknowledgement payloads.
 - The radio saturates on strong signals: keep nRF24s at low power or a little away.
 - The raw loop hears two bytes per frame, after a 4-byte sync word you choose, with no CRC.
 - Up to 4 channels, set at start. ESP32-C3 only.

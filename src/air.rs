@@ -66,6 +66,12 @@ struct Bits {
     len: usize,
 }
 
+/// A word's low 32 bits.
+const fn low_word(wide: u64) -> u32 {
+    let [.., a, b, c, d] = wide.to_be_bytes();
+    u32::from_be_bytes([a, b, c, d])
+}
+
 impl Bits {
     const fn new() -> Self {
         Self {
@@ -74,19 +80,62 @@ impl Bits {
         }
     }
 
-    /// Writes the `count` low bits of `value`, the most significant first.
+    /// Writes the `count` (up to 32) low bits of `value`, the most significant first.
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
     fn push(&mut self, value: u32, count: usize) {
-        for bit in (0..count).rev() {
-            if value >> bit & 1 != 0
-                && let Some(byte) = self.bytes.get_mut(self.len / 8)
-            {
-                *byte |= 0x80 >> (self.len % 8);
-            }
-            self.len += 1;
+        if count == 0 {
+            return;
         }
+        // The bits at the top of a 40-bit field that starts on the current byte.
+        let top = u64::from(value) << (64 - count) >> 24;
+        let wide = top >> (self.len % 8);
+        let first = self.len / 8;
+        for (at, slot) in self.bytes.iter_mut().skip(first).take(5).enumerate() {
+            // The byte at its place.
+            *slot |= (wide >> (32 - 8 * at)).to_le_bytes()[0];
+        }
+        self.len += count;
+    }
+
+    /// Appends the first `count` bits of `bytes` (each byte most significant bit first), a
+    /// byte at a time; what does not fit is dropped.
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
+    fn append(&mut self, bytes: &[u8], count: usize) {
+        let shift = self.len % 8;
+        for (at, &byte) in bytes.iter().enumerate().take(count.div_ceil(8)) {
+            let take = (count - 8 * at).min(8);
+            let byte = byte
+                & !(0xFF_u8
+                    .checked_shr(u32::try_from(take).unwrap_or(8))
+                    .unwrap_or(0));
+            let index = self.len / 8;
+            if let Some(slot) = self.bytes.get_mut(index) {
+                *slot |= byte >> shift;
+            }
+            if shift != 0
+                && let Some(slot) = self.bytes.get_mut(index + 1)
+            {
+                *slot |= byte << (8 - shift);
+            }
+            self.len += take;
+        }
+        self.len = self.len.min(8 * MAX_FRAME);
+    }
+
+    /// The `count` bits (up to 32) from `index`, the first the most significant.
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
+    fn take(&self, index: usize, count: usize) -> u32 {
+        let mut wide = 0_u64;
+        for at in index / 8..index / 8 + 5 {
+            wide = wide << 8 | u64::from(self.bytes.get(at).copied().unwrap_or(0));
+        }
+        let word = low_word(wide >> (8 - index % 8));
+        word.checked_shr(u32::try_from(32 - count).unwrap_or(32))
+            .unwrap_or(0)
     }
 
     /// The bit at `index`.
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
     fn get(&self, index: usize) -> bool {
         self.bytes
             .get(index / 8)
@@ -130,6 +179,7 @@ impl Frame {
     /// the payload longer than [`MAX_PAYLOAD`], the packet id past 3, or Enhanced
     /// `ShockBurst` asked without a CRC (the nRF24 requires one).
     #[must_use]
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
     pub fn build(packet: &Packet<'_>) -> Option<Self> {
         let Packet {
             address,
@@ -228,18 +278,14 @@ impl Frame {
     }
 
     /// The 32 bits from bit `start`, as a sync word (first on air first).
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
     pub(crate) fn window(&self, start: usize) -> [u8; 4] {
-        let bits = Bits {
-            bytes: self.bytes,
-            len: self.bits(),
-        };
-        let mut word = [0_u8; 4];
-        for at in 0..32 {
-            if bits.get(start + at) {
-                word[at / 8] |= 0x80 >> (at % 8);
-            }
+        let mut wide = 0_u64;
+        for at in start / 8..start / 8 + 5 {
+            wide = wide << 8 | u64::from(self.bytes.get(at).copied().unwrap_or(0));
         }
-        word
+        // The stretch's 32 bits.
+        low_word(wide >> (8 - start % 8)).to_be_bytes()
     }
 }
 
@@ -349,6 +395,7 @@ impl Layout<'_> {
     }
 
     /// The preamble and the address, the part of every frame a receiver knows.
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
     fn prefix(&self) -> Bits {
         let mut bits = Bits::new();
         if let Some(&first) = self.address.first() {
@@ -384,11 +431,25 @@ impl Layout<'_> {
             len: 0,
             bits: u16::try_from(known).ok()?,
         };
-        // The last of the best: the furthest start.
+        // The one that reads the most kinds of frame whole; then the shortest receptions on
+        // average over the kinds, every length as likely (the radio is deaf until one ends,
+        // and a receiver answers no sooner); then the furthest start, the most bits before
+        // the sync. On the bench, a sync from the frame's first bit is caught as well as one
+        // three bits in.
         let start = (0..=known - 32).max_by_key(|&start| {
-            self.frame_kinds()
-                .filter(|&(len, pid, no_ack)| self.read_whole(start, len, pid, no_ack))
-                .count()
+            let (whole, reach) = self.frame_kinds().fold(
+                (0_usize, 0_usize),
+                |(whole, reach), (len, pid, no_ack)| {
+                    (
+                        whole + usize::from(self.read_whole(start, len, pid, no_ack)),
+                        reach.saturating_add(
+                            Self::reach(start, &self.head(len, pid, no_ack), true)
+                                .unwrap_or(usize::MAX),
+                        ),
+                    )
+                },
+            );
+            (whole, usize::MAX - reach, start)
         })?;
         Some(Sync {
             start: u16::try_from(start).ok()?,
@@ -415,29 +476,56 @@ impl Layout<'_> {
     /// Whether a core synced from bit `start` reads a whole frame of this kind, its payload
     /// and CRC bits all zeros (the fewest bytes its header can say).
     fn read_whole(&self, start: usize, len: usize, pid: u8, no_ack: bool) -> bool {
+        let bits = self.head(len, pid, no_ack);
+        let total = bits.len + 8 * len + self.crc_bits();
+        Self::reach(start, &bits, false).is_some_and(|reach| reach >= total)
+    }
+
+    /// A frame's first bits, up to its payload (left zeros): preamble, address, control field.
+    fn head(&self, len: usize, pid: u8, no_ack: bool) -> Bits {
         let mut bits = self.prefix();
         if self.enhanced {
-            bits.push(u32::try_from(len).unwrap_or(0), 6);
+            // The length field as sent: with static payloads, the nRF24L01+'s constant.
+            let field = if self.payload_len.is_some() {
+                usize::from(STATIC_LENGTH_FIELD)
+            } else {
+                len
+            };
+            bits.push(u32::try_from(field).unwrap_or(0), 6);
             bits.push(u32::from(pid), 2);
             bits.push(u32::from(no_ack), 1);
         }
-        let total = bits.len + 8 * len + self.crc_bits();
-        let Ok(total_bits) = u16::try_from(total) else {
-            return false;
-        };
+        bits
+    }
+
+    /// Where a reception synced from bit `start` ends (bits from the frame's start), the frame's
+    /// first bits in `bits`: as far as the length byte the core reads 40 bits after the sync
+    /// says, past the two header bytes. Air bit `start + 40 + k` is the byte's bit `k`, so the
+    /// payload's, unknown, are its high bits: `worst` counts them set (the longest), else clear
+    /// (the shortest, which still tells whether a frame is read whole whatever its payload).
+    fn reach(start: usize, bits: &Bits, worst: bool) -> Option<usize> {
         let frame = Frame {
             bytes: bits.bytes,
             len: 0,
-            bits: total_bits,
+            bits: u16::try_from(start + 48).ok()?,
         };
         let [_, length, ..] = frame.window(start + 32);
-        8 * usize::from(length.reverse_bits()) + start + 48 >= total
+        let mut length = length.reverse_bits();
+        if worst {
+            for k in 0..8 {
+                if start + 40 + k >= bits.len {
+                    length |= 1 << k;
+                }
+            }
+        }
+        Some(8 * usize::from(length) + start + 48)
     }
 
     /// The frame whose bits after `sync` the core kept in `after` (air order: each byte most
     /// significant bit first), if its CRC holds. A sync found in the address more than once
     /// (an address of repeated bytes) is tried at each place.
     #[must_use]
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
     pub fn decode(&self, sync: Sync, after: &[u8]) -> Option<Decoded> {
         if !self.is_valid() {
             return None;
@@ -456,17 +544,11 @@ impl Layout<'_> {
     }
 
     /// The frame from its first `known` bits (ours) and the bits the core kept after them.
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
     fn parse(&self, prefix: &Bits, known: usize, after: &[u8]) -> Option<Decoded> {
         let mut bits = Bits::new();
-        for at in 0..known {
-            bits.push(u32::from(prefix.get(at)), 1);
-        }
-        for &byte in after {
-            if bits.len + 8 > 8 * MAX_FRAME {
-                break;
-            }
-            bits.push(u32::from(byte), 8);
-        }
+        bits.append(&prefix.bytes, known);
+        bits.append(after, (8 * after.len()).min(8 * MAX_FRAME - known) / 8 * 8);
         let mut reader = Reader { bits: &bits, at: 8 };
         for &byte in self.address {
             if reader.read(8)? != u32::from(byte) {
@@ -496,14 +578,14 @@ impl Layout<'_> {
         let crc = match self.crc {
             Crc::None => 0,
             Crc::One => {
-                let ours = crc8_bits(covered.map(|index| bits.get(index)));
+                let ours = crc8_over(&bits, covered);
                 if reader.read(8)? != u32::from(ours) {
                     return None;
                 }
                 u16::from(ours)
             }
             Crc::Two => {
-                let ours = crc16_bits(covered.map(|index| bits.get(index)));
+                let ours = crc16_over(&bits, covered);
                 if reader.read(16)? != u32::from(ours) {
                     return None;
                 }
@@ -531,13 +613,12 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     /// The next `count` bits, the first the most significant; `None` past the frame's end.
+    #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
     fn read(&mut self, count: usize) -> Option<u32> {
         if self.at + count > self.bits.len {
             return None;
         }
-        let value = (self.at..self.at + count).fold(0_u32, |value, index| {
-            value << 1 | u32::from(self.bits.get(index))
-        });
+        let value = self.bits.take(self.at, count);
         self.at += count;
         Some(value)
     }
@@ -611,14 +692,14 @@ pub fn answer(
     let bits = frame.bits();
     let last = bits.checked_sub(48)?;
     // Every 32-bit stretch, by its first bit.
-    let all = Bits {
-        bytes: frame.bytes,
-        len: bits,
-    };
     let mut words = [0_u32; MAX_FRAME * 8];
     let mut word = 0_u32;
     for at in 0..bits {
-        word = word << 1 | u32::from(all.get(at));
+        let bit = frame
+            .bytes
+            .get(at / 8)
+            .map_or(0, |byte| byte >> (7 - at % 8) & 1);
+        word = word << 1 | u32::from(bit);
         if let Some(start) = (at + 1).checked_sub(32) {
             words[start] = word;
         }
@@ -627,26 +708,22 @@ pub fn answer(
         Rate::Mbps1 => 1,
         Rate::Mbps2 => 2,
     };
-    let mut best: Option<((bool, bool, usize), Answer)> = None;
-    for start in 0..=last {
-        let [.., first, second] = words[start + 16].to_be_bytes();
+    let cut = answer_lead_us(rate, false);
+    let whole = answer_lead_us(rate, true);
+    // A place that answers on time: its reception's limit, the advance, and its rank (the
+    // packet id checked, then an answer unadvanced, then nearest the middle of the range)
+    // packed in a word.
+    let place = |start: usize| -> Option<(u32, u8, usize)> {
         // The length byte, as the core reads it (first bit on air the least significant).
         // From 2, a limit one below cuts the reception after the header; below, nothing does
         // (a limit of 0 is none), and it ends after the header, that many bytes and a CRC.
-        let len = second.reverse_bits();
-        let whole = len < 2;
-        let Some(range) = answer_lead_us(rate, whole) else {
-            continue;
-        };
-        let received = if whole {
-            start + 72 + 8 * usize::from(len)
+        let len = words[start + 16].to_be_bytes()[3].reverse_bits();
+        let (range, received, max_buf) = if len < 2 {
+            (whole.as_ref()?, start + 72 + 8 * usize::from(len), len)
         } else {
-            start + 48
+            (cut.as_ref()?, start + 48, len - 1)
         };
-        let Some(lead) = bits.checked_sub(received).map(|bits| bits / per_us) else {
-            continue;
-        };
-        let max_buf = if whole { len } else { len - 1 };
+        let lead = bits.checked_sub(received)? / per_us;
         let middle = (range.start() + range.end()) / 2;
         let advance = if lead < *range.start() {
             (middle - lead).min(usize::from(max_advance_us))
@@ -654,40 +731,78 @@ pub fn answer(
             0
         };
         if !range.contains(&(lead + advance)) {
-            continue;
+            return None;
         }
         // The packet id in the bytes checked exactly: the next packet's differs.
         let pid = pid_at.is_some_and(|at| start + 32 <= at && at + 2 <= start + 48);
-        let key = (
-            pid,
-            advance == 0,
-            usize::MAX - (lead + advance).abs_diff(middle),
-        );
-        if best.as_ref().is_some_and(|(kept, _)| *kept >= key) {
-            continue;
-        }
-        // The core syncs on the first stretch that matches: none before this one may.
-        let word = words[start];
-        if words[..start]
-            .iter()
-            .any(|&earlier| (earlier ^ word).count_ones() < SYNC_DISTANCE)
+        let off = u32::try_from((lead + advance).abs_diff(middle))
+            .ok()?
+            .min(0xFFFF);
+        let rank = u32::from(pid) << 17 | u32::from(advance == 0) << 16 | (0xFFFF - off);
+        Some((rank, max_buf, advance))
+    };
+    // The places, best first (the earliest of equals).
+    let mut ranked = [(0_u32, 0_u16); MAX_FRAME * 8];
+    let mut count = 0;
+    for start in 0..=last {
+        if let Some((rank, ..)) = place(start)
+            && let (Some(slot), Ok(start)) = (ranked.get_mut(count), u16::try_from(start))
         {
-            continue;
+            *slot = (rank, start);
+            count += 1;
         }
-        best = Some((
-            key,
-            Answer {
-                sync: Sync {
-                    start: u16::try_from(start).ok()?,
-                    word: word.to_be_bytes(),
-                },
-                header: [first, second],
-                max_buf,
-                advance_us: u8::try_from(advance).ok()?,
-            },
-        ));
     }
-    best.map(|(_, answer)| answer)
+    let ranked = &mut ranked[..count];
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // The first the core would not sync on before its place: it syncs on the first stretch
+    // that matches, so none before may come within [`SYNC_DISTANCE`] bits of its word. A
+    // stretch that matched an earlier one is likely followed by one that matches the stretch
+    // after it (a payload that repeats itself): that one is looked at first.
+    let mut twin: Option<(usize, usize)> = None;
+    let &(_, start) = ranked.iter().find(|&&(_, start)| {
+        let start = usize::from(start);
+        let own = words[start];
+        let hint = twin
+            .and_then(|(rejected, earlier)| (earlier + start).checked_sub(rejected))
+            .filter(|&earlier| earlier < start);
+        if hint.is_some_and(|earlier| near(words[earlier] ^ own)) {
+            return false;
+        }
+        let earlier = words[..start]
+            .iter()
+            .position(|&earlier| near(earlier ^ own));
+        if let Some(earlier) = earlier {
+            twin = Some((start, earlier));
+        }
+        earlier.is_none()
+    })?;
+    let (_, max_buf, advance) = place(usize::from(start))?;
+    let [first, second] = words[usize::from(start) + 16].to_be_bytes()[2..] else {
+        return None;
+    };
+    Some(Answer {
+        sync: Sync {
+            start,
+            word: words[usize::from(start)].to_be_bytes(),
+        },
+        header: [first, second],
+        max_buf,
+        advance_us: u8::try_from(advance).ok()?,
+    })
+}
+
+/// Whether two words that differ by `difference` are within [`SYNC_DISTANCE`] bits: its bits
+/// cleared one by one (no bit count instruction on the chip).
+const fn near(mut difference: u32) -> bool {
+    let mut left = SYNC_DISTANCE;
+    while left > 0 {
+        if difference == 0 {
+            return true;
+        }
+        difference &= difference - 1;
+        left -= 1;
+    }
+    false
 }
 
 /// How a sender waiting for an acknowledgement syncs on it.
@@ -705,6 +820,26 @@ pub struct AckSync {
     pub empty: [u8; 2],
     /// Whether the acknowledgement is empty for sure and `empty` its CRC: checked.
     pub exact: bool,
+    /// Without `header`, with a payload expected: the bit, in the two bytes after the sync,
+    /// where its first byte begins (the length in the sync), if that byte is whole there.
+    pub first_at: Option<u8>,
+}
+
+/// Whether a sync, which the core sends as its access address before every frame it sends
+/// (after a preamble whose last bit is the opposite of the sync's first), holds `address`
+/// whole: an nRF24 that hears it there takes what follows for a frame, and misses the real one
+/// behind it.
+fn exposes(word: u32, address: &[u8]) -> bool {
+    let width = 8 * address.len();
+    if width > 33 {
+        return false;
+    }
+    let wanted = address
+        .iter()
+        .fold(0_u64, |bits, &byte| bits << 8 | u64::from(byte));
+    let sent = u64::from(!word >> 31 & 1) << 32 | u64::from(word);
+    let mask = (1_u64 << width) - 1;
+    (0..=33 - width).any(|shift| (sent >> shift) & mask == wanted)
 }
 
 /// The sync on the acknowledgement of a packet with id `pid`: `None` when it cannot be had.
@@ -714,18 +849,22 @@ pub struct AckSync {
 /// length field is [`STATIC_LENGTH_FIELD`], as in every frame.
 ///
 /// The core listens from a fixed time after it stops sending, and an nRF24 answers 130 µs
-/// after a frame's end (frames sent [`Frame::end_aligned`]). Measured on the bench, 150
-/// packets a point, the transmitter's retransmissions by the sync's first bit: at 1 Mbit/s,
-/// none heard from bits 9 and 13, 90 to 180 from bit 17, at most 2 from bits 21 to 37 (none
-/// from 25); at 2 Mbit/s, none heard from bits 21 and 25, 30 to 34 from 29 and 33, 180 and
-/// more from 37 and 41. And the sync holds none of the payload's bits, which the sender does
-/// not know.
+/// after a frame's end. Frames are sent [`Frame::end_aligned`] and folded into the core's
+/// CRC ([`fold_into_core_crc`]), so the core stops where they end. Measured on the bench
+/// before that fold, 150 packets a point, the transmitter's retransmissions by the sync's
+/// first bit: at 1 Mbit/s, none heard from bits 9 and 13, 90 to 180 from bit 17, at most 2
+/// from bits 21 to 37; at 2 Mbit/s, none from bits 21 and 25, 30 to 34 from 29 and 33. With
+/// it, the acknowledgement comes 24 bits sooner: heard from bit 9 at both rates (0 to 2
+/// retransmissions in 150). And the sync holds none of the payload's bits, which the sender
+/// does not know, nor the whole address: the core sends its sync before each frame, where an
+/// nRF24 would take it for the frame's start.
 ///
-/// At 1 Mbit/s with a 5-byte address and payloads, bits 17 to 48 are the address and the
-/// length's highest bit: one sync for every acknowledgement up to 31 bytes, whatever its id.
-/// Otherwise the sync takes in the control field (so the length must be the expected one,
-/// and the id changes it), or the CRC of an empty acknowledgement: from bit 25 at 1 Mbit/s,
-/// 33 at 2 Mbit/s, or as late as the payload allows.
+/// With payloads, the sync is the address's last 31 bits and the length's highest: one sync
+/// for every acknowledgement up to 31 bytes, whatever its id, the two bytes after it the field's
+/// rest and the payload's first byte. Otherwise (or where that sync would hold the address)
+/// it takes in the control field, so the length must be the expected one and the id changes
+/// it, or the CRC of an empty acknowledgement: from bit 25 at 1 Mbit/s, 33 at 2 Mbit/s, or as
+/// late as the payload allows.
 #[must_use]
 pub fn ack_sync(
     address: &[u8],
@@ -763,21 +902,27 @@ pub fn ack_sync(
         let [a, b, ..] = empty.window(start + 32);
         [a, b]
     };
-    if dynamic && payloads && rate == Rate::Mbps1 && width == ADDRESS_LEN && len < MAX_PAYLOAD {
+    let any = field_start(width) - 31;
+    if dynamic
+        && payloads
+        && len < MAX_PAYLOAD
+        && !exposes(u32::from_be_bytes(frame.window(any)), address)
+    {
         return Some(AckSync {
             sync: Sync {
-                start: 17,
-                word: frame.window(17),
+                start: u16::try_from(any).ok()?,
+                word: frame.window(any),
             },
             per_pid: false,
             header: true,
-            empty: after(17),
+            empty: after(any),
             exact: false,
+            first_at: None,
         });
     }
     let (earliest, best) = match rate {
-        Rate::Mbps1 => (17, 25),
-        Rate::Mbps2 => (33, 33),
+        Rate::Mbps1 => (9, 25),
+        Rate::Mbps2 => (9, 33),
     };
     // The payload's bits, unknown, are out of the sync.
     let end = if len > 0 {
@@ -785,10 +930,9 @@ pub fn ack_sync(
     } else {
         frame.bits()
     };
-    let start = best.min(end.checked_sub(32)?);
-    if start < earliest {
-        return None;
-    }
+    let start = (earliest..=best.min(end.checked_sub(32)?))
+        .rev()
+        .find(|&start| !exposes(u32::from_be_bytes(frame.window(start)), address))?;
     Some(AckSync {
         sync: Sync {
             start: u16::try_from(start).ok()?,
@@ -799,6 +943,10 @@ pub fn ack_sync(
         empty: after(start),
         // The CRC, whole in the two bytes after the sync.
         exact: len == 0 && start + 48 == frame.bits(),
+        first_at: (len > 0)
+            .then(|| end - (start + 32))
+            .filter(|&at| at <= 8)
+            .and_then(|at| u8::try_from(at).ok()),
     })
 }
 
@@ -821,6 +969,142 @@ fn crc16_bits(bits: impl Iterator<Item = bool>) -> u16 {
         let crc = crc << 1;
         if feedback { crc ^ 0x1021 } else { crc }
     })
+}
+
+/// The two-byte CRC over `bits`' range `covered`, starting on a byte: its whole bytes, then the
+/// bits left.
+#[cfg_attr(feature = "esp32c3", esp_hal::ram)]
+fn crc16_over(bits: &Bits, covered: core::ops::Range<usize>) -> u16 {
+    let whole = (covered.end - covered.start) / 8;
+    let first = covered.start / 8;
+    let crc = bits.bytes[first..first + whole]
+        .iter()
+        .fold(0xFFFF_u16, |crc, &byte| {
+            (0..8).fold(crc ^ (u16::from(byte) << 8), |crc, _| {
+                if crc & 0x8000 == 0 {
+                    crc << 1
+                } else {
+                    (crc << 1) ^ 0x1021
+                }
+            })
+        });
+    (covered.start + 8 * whole..covered.end).fold(crc, |crc, index| {
+        let feedback = (crc & 0x8000 != 0) ^ bits.get(index);
+        let crc = crc << 1;
+        if feedback { crc ^ 0x1021 } else { crc }
+    })
+}
+
+/// The one-byte CRC, as [`crc16_over`].
+#[cfg_attr(feature = "esp32c3", esp_hal::ram)]
+fn crc8_over(bits: &Bits, covered: core::ops::Range<usize>) -> u8 {
+    let whole = (covered.end - covered.start) / 8;
+    let first = covered.start / 8;
+    let crc = bits.bytes[first..first + whole]
+        .iter()
+        .fold(0xFF_u8, |crc, &byte| {
+            (0..8).fold(crc ^ byte, |crc, _| {
+                if crc & 0x80 == 0 {
+                    crc << 1
+                } else {
+                    (crc << 1) ^ 0x07
+                }
+            })
+        });
+    (covered.start + 8 * whole..covered.end).fold(crc, |crc, index| {
+        let feedback = (crc & 0x80 != 0) ^ bits.get(index);
+        let crc = crc << 1;
+        if feedback { crc ^ 0x07 } else { crc }
+    })
+}
+
+/// The Bluetooth core's CRC-24 (polynomial `x^24 + x^10 + x^9 + x^6 + x^4 + x^3 + x + 1`): one
+/// bit on air into its register. It goes out after each frame the core sends, its high bit
+/// first.
+const fn core_crc_bit(state: u32, bit: u32) -> u32 {
+    let feedback = (state >> 23 ^ bit) & 1;
+    let shifted = (state << 1) & 0x00FF_FFFF;
+    if feedback == 0 {
+        shifted
+    } else {
+        shifted ^ CORE_CRC_POLY
+    }
+}
+
+/// The core's CRC-24 register before `bit`, from the one after.
+const fn core_crc_unbit(state: u32, bit: u32) -> u32 {
+    let feedback = state & 1;
+    let shifted = if feedback == 0 {
+        state
+    } else {
+        state ^ CORE_CRC_POLY
+    };
+    shifted >> 1 | ((feedback ^ bit) & 1) << 23
+}
+
+const CORE_CRC_POLY: u32 = 0x065B;
+
+/// The core's CRC-24 register after its own `header` (each byte least significant bit first,
+/// as it sends them) from `init`: where it stands as the bytes it was given begin.
+#[must_use]
+pub const fn core_crc_start(header: [u8; 2], init: u32) -> u32 {
+    let mut state = init;
+    let mut at = 0;
+    while at < 16 {
+        state = core_crc_bit(state, (header[at / 8] >> (at % 8)) as u32 & 1);
+        at += 1;
+    }
+    state
+}
+
+/// `bytes` (on air, most significant bit first) made so the core's CRC-24 sends their end.
+///
+/// Three bytes go before them, and their last three are left out: the CRC the core appends is
+/// those. The frame ends where the core stops sending, 24 bits sooner than with the CRC after
+/// it, the same length in all; a receiver ignores the three bytes before its preamble. The
+/// acknowledgement, 130 µs after the frame's end, then comes that much sooner after the core
+/// turns to listening. `start`: the CRC's register as the bytes begin ([`core_crc_start`]).
+/// `None` for fewer than three bytes or more than a frame.
+#[must_use]
+pub fn fold_into_core_crc(bytes: &[u8], start: u32) -> Option<([u8; MAX_FRAME], usize)> {
+    let len = bytes.len();
+    if !(3..=MAX_FRAME).contains(&len) {
+        return None;
+    }
+    let (body, tail) = bytes.split_at(len - 3);
+    // The register wanted before the last three bytes: theirs, run back over the body.
+    let mut need = tail
+        .iter()
+        .fold(0_u32, |word, &byte| word << 8 | u32::from(byte));
+    for &byte in body.iter().rev() {
+        for bit in 0..8 {
+            need = core_crc_unbit(need, u32::from(byte >> bit & 1));
+        }
+    }
+    // Over 24 bits, the start shifts out; the register is the sum of the polynomial shifted
+    // by 23 - k for each step k whose feedback is set: solved from its low bits up.
+    let mut feedback = 0_u32;
+    let mut sum = 0_u32;
+    for step in (0..24).rev() {
+        let at = 23 - step;
+        if (need ^ sum) >> at & 1 != 0 {
+            feedback |= 1 << step;
+            sum ^= (CORE_CRC_POLY << at) & 0x00FF_FFFF;
+        }
+    }
+    // The bits that give that feedback.
+    let mut state = start;
+    let mut free = 0_u32;
+    for step in 0..24 {
+        let wanted = feedback >> step & 1;
+        let bit = (state >> 23 ^ wanted) & 1;
+        free = free << 1 | bit;
+        state = core_crc_bit(state, bit);
+    }
+    let mut out = [0_u8; MAX_FRAME];
+    out[..3].copy_from_slice(&free.to_be_bytes()[1..]);
+    out[3..len].copy_from_slice(body);
+    Some((out, len))
 }
 
 /// The one-byte CRC over a stream of bits, the first first.
@@ -1056,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn listen_sync_leaves_the_most_preamble_that_reads_every_frame_whole() {
+    fn listen_sync_reads_every_frame_whole_and_soonest_done() {
         let address = [0x12, 0x34, 0x56, 0x78, 0x5A];
         let layout = |payload_len| Layout {
             address: &address,
@@ -1069,22 +1353,23 @@ mod tests {
                 .frame_kinds()
                 .all(|(len, pid, no_ack)| layout.read_whole(usize::from(start), len, pid, no_ack))
         };
-        // 4-byte payloads: the length field, read backwards, says 8 bytes or more past the
-        // address, enough. The whole preamble is left.
+        // 4-byte payloads (the length field 0x33): every start up to the address's fourth bit
+        // reads them whole. From bit 4 the core reads a length of 53 bytes whatever the id;
+        // from the whole preamble, the id is the length's high bits: 51 to 243 bytes, a
+        // reception up to 2 ms long, deaf.
         let four = layout(Some(4));
-        assert_eq!(
-            four.listen_sync().unwrap(),
-            Sync {
-                start: 8,
-                word: [0x12, 0x34, 0x56, 0x78]
-            }
-        );
+        assert!((0..=11).all(|start| whole(&four, start)));
+        assert_eq!(four.listen_sync().unwrap().start, 4);
         // Any length: a sync from bit 4 on reads a 32-byte payload's length field as 1 to 31
-        // bytes, too few. From bit 3, the address's last bits say enough for all.
+        // bytes, too few. From bits 0 to 3, the address's last bits say enough for all. From
+        // bit 0 the length read is the address's last byte, 90 whatever the frame; from bit 1,
+        // the length field's first bit is its high bit: 45, but 173 for 32 bytes. The fewest
+        // on average.
         let any = layout(None);
         let sync = any.listen_sync().unwrap();
-        assert_eq!(sync.start, 3);
-        assert!(whole(&any, 3) && !(4..=16).any(|start| whole(&any, start)));
+        assert_eq!(sync.start, 1);
+        assert!((0..=3).all(|start| whole(&any, start)));
+        assert!(!(4..=16).any(|start| whole(&any, start)));
         // Three bytes: the sync is the preamble and the address, the only 32 bits known.
         let short = Layout {
             address: &address[..3],
@@ -1097,6 +1382,40 @@ mod tests {
                 word: [0x55, 0x12, 0x34, 0x56]
             }
         );
+    }
+
+    #[test]
+    fn folded_frames_end_with_the_core_crc() {
+        // On the bench: a ShockBurst frame without CRC (address 12 34 56 78 5A, eight zero
+        // bytes) as the core sent it, its CRC-24 after it read by an nRF24L01+: 6C 9A 9C.
+        let start = core_crc_start([0x06, 42], 0x0055_5555);
+        assert_eq!(start, 0x00E4_E15B);
+        let frame = [0x55, 0x12, 0x34, 0x56, 0x78, 0x5A, 0, 0, 0, 0, 0, 0, 0, 0];
+        let crc = |bytes: &[u8]| {
+            bytes.iter().fold(start, |state, &byte| {
+                (0..8).fold(state, |state, bit| {
+                    core_crc_bit(state, u32::from(byte >> (7 - bit) & 1))
+                })
+            })
+        };
+        assert_eq!(crc(&frame), 0x006C_9A9C);
+        // Folded, the CRC is the frame's last three bytes.
+        let mut seed = 0x1234_5678_u32;
+        for len in 3..=MAX_FRAME {
+            for _ in 0..50 {
+                let bytes: [u8; MAX_FRAME] = core::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed.to_be_bytes()[0]
+                });
+                let (folded, out) = fold_into_core_crc(&bytes[..len], start).unwrap();
+                assert_eq!(out, len);
+                assert_eq!(folded[3..len], bytes[..len - 3]);
+                let tail = u32::from_be_bytes([0, bytes[len - 3], bytes[len - 2], bytes[len - 1]]);
+                assert_eq!(crc(&folded[..len]), tail);
+            }
+        }
     }
 
     #[test]
@@ -1248,22 +1567,27 @@ mod tests {
             }
         );
         assert!(ack.per_pid && !ack.header && !ack.exact);
-        // What cannot be had: a payload at 2 Mbit/s, three bytes at 2 Mbit/s, a payload after
-        // three bytes at 1 Mbit/s.
-        assert!(ack_sync(&address, 0, Rate::Mbps2, Crc::Two, true, true, 1).is_none());
-        assert!(ack_sync(&address[..3], 0, Rate::Mbps2, Crc::Two, true, false, 0).is_none());
-        assert!(ack_sync(&address[..3], 0, Rate::Mbps1, Crc::Two, true, true, 1).is_none());
-        // Four bytes at 1 Mbit/s with payloads: the field is in the sync, the length must be
-        // known.
+        // With the core's CRC folded into the frame ([`fold_into_core_crc`]), the
+        // acknowledgement comes 24 bits sooner after the core stops: payloads at 2 Mbit/s, the
+        // same sync as at 1 Mbit/s.
+        let two = ack_sync(&address, 3, Rate::Mbps2, Crc::Two, true, true, 1).unwrap();
+        assert!(usize::from(two.sync.start) == 17 && two.header && !two.per_pid);
+        // Four bytes: from bit 9, any length, unless the core's access address (the sync after
+        // a preamble bit) would then hold the address whole; then per id, the length known.
         let four = ack_sync(&address[..4], 1, Rate::Mbps1, Crc::Two, true, true, 5).unwrap();
-        assert!(four.per_pid && usize::from(four.sync.start) == 17);
-        assert_ne!(
-            four.sync.word,
-            ack_sync(&address[..4], 1, Rate::Mbps1, Crc::Two, true, true, 6)
-                .unwrap()
-                .sync
-                .word
-        );
+        assert!(usize::from(four.sync.start) == 9 && four.header);
+        let exposed = [0x52, 0x34, 0x56, 0x78];
+        let four = ack_sync(&exposed, 1, Rate::Mbps1, Crc::Two, true, true, 4).unwrap();
+        assert!(four.per_pid && !four.header && four.first_at.is_some());
+        assert!(!exposes(u32::from_be_bytes(four.sync.word), &exposed));
+        // Three bytes: per id, the payload's first byte right after the sync.
+        for rate in [Rate::Mbps1, Rate::Mbps2] {
+            let three = ack_sync(&address[..3], 0, rate, Crc::Two, true, true, 4).unwrap();
+            assert_eq!((three.sync.start, three.first_at), (9, Some(0)));
+            assert!(ack_sync(&address[..3], 0, rate, Crc::Two, true, false, 0).is_some());
+        }
+        // Unless the address's first two bits differ: the core's sync would hold it whole.
+        assert!(ack_sync(&[0x52, 0x34, 0x56], 0, Rate::Mbps1, Crc::Two, true, true, 4).is_none());
     }
 
     #[test]

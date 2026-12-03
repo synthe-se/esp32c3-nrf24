@@ -133,6 +133,14 @@ const IPF_INSERT: usize = 428;
 const IPF_ERROR: usize = 465;
 /// The highest nRF24 channel.
 const MAX_CHANNEL: u8 = 125;
+/// The RF test's payload type (the HCI command's), the first byte of the header the core sends
+/// before the buffer.
+const TEST_PAYLOAD_TYPE: u8 = 0x06;
+/// The core's CRC-24 register as the buffer begins: from the RF test's initial value 0x555555
+/// over its header (the payload type, the descriptor's length). Measured on the bench.
+#[expect(clippy::cast_possible_truncation, reason = "MAX_FRAME is 42")]
+const CORE_CRC_START: u32 =
+    crate::air::core_crc_start([TEST_PAYLOAD_TYPE, MAX_FRAME as u8], 0x0055_5555);
 /// The TX buffer allocated from the controller.
 const TX_BUFFER: u16 = 64;
 /// How far ahead of now an event after an abort is placed: four half-slots (1.25 ms). Two
@@ -208,6 +216,20 @@ impl Wire {
             len: source.len(),
         }
     }
+    /// A frame that ends where the core stops sending: its last three bytes the core's CRC
+    /// ([`crate::air::fold_into_core_crc`]).
+    pub(crate) fn folded(frame: &Frame) -> Self {
+        let Some((air, len)) = crate::air::fold_into_core_crc(frame.as_bytes(), CORE_CRC_START)
+        else {
+            return Self::new(frame);
+        };
+        let mut bytes = [0_u8; MAX_FRAME];
+        for (to, from) in bytes.iter_mut().zip(&air[..len]) {
+            *to = from.reverse_bits();
+        }
+        Self { bytes, len }
+    }
+
     /// Bytes as they go to the core (already bit-swapped).
     pub(crate) const fn raw(bytes: [u8; MAX_FRAME], len: usize) -> Self {
         Self { bytes, len }
@@ -298,6 +320,29 @@ static OWN_TIM: Shared<[u32; 2]> = Shared::new([0; 2]);
 static ANSWER: Shared<Option<Answer>> = Shared::new(None);
 static SAVED_TEST: Shared<u32> = Shared::new(0);
 static ERRORS: Shared<u32> = Shared::new(0);
+/// Whether a listening event ends at the first window that delivered a frame: a receiver that
+/// answers on the repeat, which comes sooner the sooner the next event starts. An abort asked
+/// at the window's interrupt's entry is taken; asked later in it, after the frame's
+/// processing, the core drops it and the event runs on to a later window (~1 ms more, on the
+/// bench).
+static EAGER: Shared<bool> = Shared::new(false);
+/// The frames of a listening event ended early, processed as it ends (`frm_isr_hook`), once
+/// the core placed the next event: placed from the end, which waits for the interrupt they
+/// were heard in.
+static PENDING: Shared<[Option<Heard>; RX_DESCRIPTORS]> = Shared::new([None; RX_DESCRIPTORS]);
+/// Between an event's end and the next one's start: that one takes the format, sync and
+/// answer held by then, no abort needed (one would end it).
+static BETWEEN: Shared<bool> = Shared::new(false);
+
+/// While `stop` ends the test: the ROM's own abort, asked as the test ends, can be dropped as
+/// ours can, and a sending event would then run on with the command unanswered (seen on the
+/// bench, once in four stops of a transmitter). Asked again at each window's end.
+static ENDING: Shared<bool> = Shared::new(false);
+
+/// Whether listening events end at their first frame ([`EAGER`]).
+pub fn set_eager(eager: bool) {
+    EAGER.set(eager);
+}
 
 type Hook = extern "C" fn(u32, u32, u32, u32, u32, u32) -> u32;
 
@@ -329,12 +374,14 @@ fn cs_read(at: usize) -> u8 {
 /// The core's time, µs (its low 32 bits), from its half-slots of 312.5 µs (28 bits) and its
 /// fine count (the half-µs left of the half-slot, from 624 down).
 #[expect(clippy::cast_possible_truncation, reason = "the time's low 32 bits")]
+#[esp_hal::ram]
 pub fn core_us(hs: u32, fine: u16) -> u32 {
     let hs = u64::from(hs & 0x0FFF_FFFF);
     u64::midpoint(hs * 625, u64::from(624_u16.saturating_sub(fine & 0x3FF))) as u32
 }
 
 /// The core's time now, µs, sampled as `r_rwip_time_get` does.
+#[esp_hal::ram]
 pub fn core_now() -> u32 {
     // SAFETY: the core's clock registers: `SAMP` set samples the clock, and clears itself.
     unsafe {
@@ -364,12 +411,14 @@ static SENT: Shared<Wire> = Shared::new(Wire {
     len: 0,
 });
 
+#[esp_hal::ram]
 fn write_frame(wire: &Wire) {
     SENT.set(*wire);
     copy_frame(wire);
 }
 
 /// The frame into the TX buffer, its length into the RF test's register.
+#[esp_hal::ram]
 fn copy_frame(wire: &Wire) {
     let data = TX_DATA.get() as *mut u8;
     for (at, &byte) in wire.as_bytes().iter().enumerate() {
@@ -450,13 +499,18 @@ fn band_of(channel: u8) -> Option<&'static Shared<Band>> {
 // ---------------------------------------------------------------- the engine's controls
 
 /// Aborts the running event: the next one takes the format, sync and rate held now.
+#[esp_hal::ram]
 fn abort() {
+    if BETWEEN.get() {
+        return;
+    }
     ABORTING.set(true);
     set_descriptor_len();
     request_abort();
 }
 
 /// The abort bit, which clears itself.
+#[esp_hal::ram]
 fn request_abort() {
     // SAFETY: the core's control register.
     unsafe { write_volatile(RWBLECNTL, read_volatile(RWBLECNTL) | RFTEST_ABORT) };
@@ -464,6 +518,7 @@ fn request_abort() {
 
 /// The TX descriptor's length byte back to the test's: the ROM checks one against the other as
 /// an event starts after an abort.
+#[esp_hal::ram]
 fn set_descriptor_len() {
     let descriptor = TX_DESC.get();
     if descriptor == 0 {
@@ -479,11 +534,12 @@ fn set_descriptor_len() {
 
 /// The frame the next rounds send. In the controller's interrupt, or in a critical section.
 pub fn put(frame: &Frame) {
-    write_frame(&Wire::new(frame));
+    write_frame(&Wire::folded(frame));
 }
 
 /// Sending (the looping TX format) or listening (the RX format): a new event when it changes.
 /// In the controller's interrupt, or in a critical section.
+#[esp_hal::ram]
 pub fn set_sending(send: bool) {
     if WANT_TX.get() != send {
         WANT_TX.set(send);
@@ -494,6 +550,7 @@ pub fn set_sending(send: bool) {
 
 /// Sending an acknowledgement now: the next event as soon as the ROM takes it (two
 /// half-slots), for a short frame written in the interrupt that heard the packet.
+#[esp_hal::ram]
 pub fn send_now() {
     if !WANT_TX.get() {
         WANT_TX.set(true);
@@ -504,6 +561,7 @@ pub fn send_now() {
 
 /// The sync word the next events hold: a new event when it changes. In the controller's
 /// interrupt, or in a critical section.
+#[esp_hal::ram]
 pub fn set_sync(sync: [u8; 4]) {
     if SYNC.get() != sync {
         SYNC.set(sync);
@@ -531,6 +589,7 @@ pub enum PathDelay {
 pub const MAX_ADVANCE_US: u8 = 32;
 
 /// Sets the send path's delay, at both rates. Anywhere: the registers are the core's.
+#[esp_hal::ram]
 pub fn set_path_delay(delay: PathDelay) {
     let own = OWN_TIM.get();
     for (register, own) in RADIOTXRXTIM.into_iter().zip(own) {
@@ -562,12 +621,14 @@ pub struct Answer {
 /// comes a fixed time after the sync whatever the frame's data; and the buffer holds the idle
 /// frame but for the one send that follows a caught repeat, written in its interrupt. In the
 /// controller's interrupt, or in a critical section.
+#[esp_hal::ram]
 pub fn set_answer(answer: Option<Answer>) {
     ANSWER.set(answer);
 }
 
 /// The receive window the next events hold (taken as an event starts). In the controller's
 /// interrupt, or in a critical section.
+#[esp_hal::ram]
 pub fn set_window(window: u16) {
     RX_WINDOW.set(window);
 }
@@ -686,15 +747,30 @@ extern "C" fn rx_isr_hook(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) 
     // An aborted event's window, before the event's end: no round (the event that follows
     // starts over).
     let aborted = ABORTING.get();
-    if aborted {
+    if aborted || ENDING.get() {
         // The core drops an abort it cannot take where it is (the bit clears itself all the
         // same): a sending event asked to stop could run on for good. Asked again at each
-        // window's end, until the event ends (`frm_isr_hook`).
+        // window's end, until the event ends (`frm_isr_hook`), or the test does ([`ENDING`]).
         request_abort();
     }
     let listening = LISTENING.get();
     let mut heard = [None; RX_DESCRIPTORS];
     collect(listening, &mut heard);
+    if EAGER.get()
+        && listening
+        && !aborted
+        && heard
+            .iter()
+            .flatten()
+            .any(|heard| matches!(heard, Heard::Frame { .. }))
+    {
+        MARGIN.set(ACK_HALF_SLOTS);
+        abort();
+        deliver_pending();
+        PENDING.set(heard);
+        return old(2, a0, a1, a2, a3, a4, a5);
+    }
+    deliver_pending();
     match DRIVER.get() {
         Driver::None => {}
         Driver::Raw(step) => {
@@ -742,6 +818,7 @@ const ANSWER_SEND_US: u32 = 800;
 /// the buffer for the one send that follows, then, once it went out (the RF test's count of
 /// frames sent moved on), the idle frame back. A window that caught anything else is answered
 /// with the idle frame: its frame is not the one acknowledged. Whether the answer went out.
+#[esp_hal::ram]
 fn answer(heard: &[Option<Heard>; RX_DESCRIPTORS]) -> bool {
     let Some(answer) = ANSWER.get() else {
         return false;
@@ -779,6 +856,7 @@ fn since_event(stamp: u32) -> bool {
 
 /// The descriptors the core finished since the last look, read into `heard`: header bytes
 /// sending, whole frames listening.
+#[esp_hal::ram]
 fn collect(listening: bool, heard: &mut [Option<Heard>; RX_DESCRIPTORS]) {
     let descriptors = em(EM_RX_DESC).cast::<u32>();
     let mut last = LAST_DESC.get();
@@ -874,7 +952,28 @@ extern "C" fn insert_hook(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) 
 /// it are the next event's.
 extern "C" fn frm_isr_hook(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) -> u32 {
     ABORTING.set(false);
-    old(4, a0, a1, a2, a3, a4, a5)
+    let result = old(4, a0, a1, a2, a3, a4, a5);
+    BETWEEN.set(true);
+    deliver_pending();
+    BETWEEN.set(false);
+    result
+}
+
+/// The frames put aside by an early end, to the driver.
+#[esp_hal::ram]
+fn deliver_pending() {
+    let pending = PENDING.get();
+    if pending.iter().all(Option::is_none) {
+        return;
+    }
+    PENDING.set([None; RX_DESCRIPTORS]);
+    if matches!(DRIVER.get(), Driver::Esb) {
+        for heard in pending.iter().flatten() {
+            if matches!(heard, Heard::Frame { .. }) {
+                crate::esb::heard(*heard);
+            }
+        }
+    }
 }
 
 /// `r_rwble_isr`'s error handler, which the controller leaves empty (it asserts): counted,
@@ -1063,7 +1162,7 @@ pub fn run<H: Read + Write>(ble: &mut H, engine: &Engine<'_>) -> Result<(), Faul
     let len = u8::try_from(MAX_FRAME).unwrap_or(u8::MAX);
     command(
         ble,
-        &[0x01, 0x34, 0x20, 4, TEST_CHANNEL, len, 0x06, 1],
+        &[0x01, 0x34, 0x20, 4, TEST_CHANNEL, len, TEST_PAYLOAD_TYPE, 1],
         0x2034,
     )?;
     wait(20_000);
@@ -1145,8 +1244,10 @@ pub unsafe fn stop<H: Read + Write>(ble: &mut H) -> Result<(), Fault> {
         DRIVER.set(Driver::None);
         RX_TEST.set(false);
         WANT_TX.set(false);
+        ENDING.set(true);
     });
     let ended = command(ble, &[0x01, 0x1F, 0x20, 0], 0x201F);
+    ENDING.set(false);
     wait(10_000);
     // SAFETY: the table's entries this crate hooked, given back the functions saved from them;
     // the registers and memory `save` read.

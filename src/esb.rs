@@ -28,11 +28,14 @@
 //! - one address, one pipe;
 //! - **a receiver acknowledges the transmitter's first repeat, not its first frame.** The
 //!   radio cannot turn round in the nRF24's 130 µs; it catches a retransmission instead, bit
-//!   for bit the same, and answers it on time ([`crate::air::answer`]). The answer comes 4 to
-//!   5 ms after the first frame, so the transmitter must still be retrying by then: on the
-//!   bench with dynamic payloads, accepted at the 9th retransmission with `ARD` 250 µs and 16
-//!   bytes (6th with 32), the 6th at 500 µs, the 3rd or 4th at 1 ms, the 2nd or 3rd at 4 ms.
-//!   The nRF24's defaults (`ARC` 3, `ARD` 250 µs) fall short: give `ARC` 15;
+//!   for bit the same, and answers it on time ([`crate::air::answer`]). The radio stops
+//!   listening as soon as it heard the frame, and the next listening event, placed by the
+//!   Bluetooth core no sooner than ~2 ms after, catches the repeat: the answer comes 2.5 to
+//!   3.5 ms after the first frame, so the transmitter must still be retrying by then. On the
+//!   bench, 200 packets a point, accepted at the 5th retransmission with `ARD` 250 µs and 16
+//!   or 32 bytes of dynamic payload (6th with 8 bytes of zeros), the 4th with 8 static bytes
+//!   at 500 µs (3rd with 32), the 3rd at 1 ms, the 1st at 4 ms; at 2 Mbit/s, the 4th at
+//!   500 µs. The nRF24's defaults (`ARC` 3, `ARD` 250 µs) fall short: give `ARC` 15;
 //! - the receiver tells the repeat from the next packet by the two bytes the radio checks
 //!   after its sync, which hold the packet id up to 8 bytes of payload. Past that they are
 //!   payload bytes: should the transmitter give up (`MAX_RT`) while the receiver waits for the
@@ -45,12 +48,11 @@
 //! - a frame with no place to catch its repeat on time (a 32-byte payload of zeros: every
 //!   stretch late enough repeats an earlier one, where the radio would sync first) is
 //!   received, but not acknowledged;
-//! - a transmitter learns of an acknowledgement's payload only its length and, at 1 Mbit/s with
-//!   a 5-byte address, its first byte ([`take_ack`]): the radio keeps two bytes of what it
-//!   hears while sending. At 2 Mbit/s, or with a 3-byte address, only empty acknowledgements
-//!   are heard. With acknowledgement payloads its sync must start early in the
-//!   acknowledgement, where the radio catches it about every other time ([`crate::air::ack_sync`]):
-//!   give `ARC` a few retries more;
+//! - a transmitter learns of an acknowledgement's payload only its length and first byte
+//!   ([`take_ack`]): the radio keeps two bytes of what it hears while sending. With a 3-byte
+//!   address, or a 4-byte one the radio's own sync would hold, the length must be the expected
+//!   one ([`Settings::ack_len`]); with a 3-byte address whose first two bits differ, no
+//!   payload can be heard ([`crate::air::ack_sync`]);
 //! - when the radio listens, it keeps as many bytes as the byte 40 bits after its sync says
 //!   (read backwards): the sync starts as far in as every frame of the layout is still kept
 //!   whole ([`crate::air::Layout::listen_sync`]), and the radio syncs better the more of the
@@ -121,8 +123,8 @@ pub struct Settings<'a> {
     /// The wait between retransmissions (`ARD`), µs: at least the radio's round (~0.5 ms).
     pub retry_delay: Micros,
     /// The acknowledgement payload length a transmitter expects with `ack_payloads` when its
-    /// sync must know it (at 1 Mbit/s with a 4-byte address); with a 5-byte address at 1 Mbit/s
-    /// any length is heard; at 2 Mbit/s or with a 3-byte address, only 0.
+    /// sync must know it: with a 3-byte address, or a 4-byte one whose last 31 bits, after the
+    /// opposite of their first, are the whole address. Otherwise any length is heard.
     pub ack_len: u8,
     /// Weaker than this (dBm), what the radio hears is dropped as noise.
     pub rssi_floor: i8,
@@ -366,6 +368,7 @@ impl Fixed {
         }
     }
     /// The frame for `payload`, with its packet control field when enhanced.
+    #[esp_hal::ram]
     fn frame(&self, payload: &[u8], pid: u8, no_ack: bool) -> Option<Frame> {
         Frame::build(&Packet {
             address: self.address(),
@@ -452,6 +455,7 @@ fn idle_wire() -> Wire {
 impl State {
     /// The listening sync for the receiver, the address's otherwise (heard frames are dropped).
     fn listen(&mut self) {
+        radio::set_eager(self.role == Role::Receiver && self.fixed.enhanced && self.fixed.auto_ack);
         radio::set_sync(self.listen.word);
         radio::set_window(radio::listen_window());
         self.sending = false;
@@ -633,11 +637,12 @@ impl State {
             if ack.exact && bytes != ack.empty {
                 return None;
             }
-            return Some(Ack {
-                len: None,
-                first: None,
-                rssi,
-            });
+            // With payloads, the sync held the length: the expected one.
+            let len = self.fixed.ack_payloads.then_some(self.fixed.ack_len);
+            let first = ack
+                .first_at
+                .map(|at| (u16::from_be_bytes(bytes) << at).to_be_bytes()[0]);
+            return Some(Ack { len, first, rssi });
         }
         // After the sync: the length's five low bits, the id, the no-ack flag, the payload's
         // first byte (or the CRC's).
@@ -657,6 +662,7 @@ impl State {
     }
 
     /// A receiver heard a frame.
+    #[esp_hal::ram]
     fn receiver_heard(&mut self, bytes: &[u8], rssi: i8, now: Micros) {
         if rssi < self.fixed.rssi_floor {
             return;
@@ -687,6 +693,7 @@ impl State {
         }
     }
 
+    #[esp_hal::ram]
     fn keep(&mut self, decoded: &Decoded, rssi: i8, now: Micros) {
         let mut payload = [0_u8; MAX_PAYLOAD];
         let len = decoded.payload().len();
@@ -711,6 +718,7 @@ impl State {
     /// the transmitter listens. Until then the event sends the idle frame, which no nRF24
     /// takes; the acknowledgement is written in the interrupt that caught the repeat, once its
     /// header is checked, and taken back as soon as it went out.
+    #[esp_hal::ram]
     fn acknowledge(&mut self, heard: &Decoded) {
         let fixed = self.fixed;
         let queued = if fixed.ack_payloads {
@@ -790,6 +798,8 @@ impl State {
 }
 
 /// A frame heard while listening (the radio's interrupt).
+
+#[esp_hal::ram]
 pub(crate) fn heard(heard: Heard) {
     let now = radio::now();
     critical_section::with(|cs| {
@@ -831,8 +841,8 @@ pub(crate) fn window_end(windows: &[Option<Heard>], answered: bool) {
 ///
 /// # Errors
 /// [`Fault::Config`] when the settings are not ones an nRF24 takes, or ones this radio cannot
-/// hear acknowledgements with (a payload expected at 2 Mbit/s or after a 3-byte address); as
-/// [`crate::start`] otherwise.
+/// hear acknowledgements with (payloads after a 3-byte address whose first two bits differ:
+/// [`crate::air::ack_sync`]); as [`crate::start`] otherwise.
 #[expect(
     unsafe_code,
     reason = "the radio's contract, which `crate::start` states"

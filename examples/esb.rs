@@ -130,6 +130,7 @@ fn settings(channels: &[u8]) -> Settings<'_> {
         settings.payload_len = SIZE as u8;
     }
     settings.ack_payloads = settings.dynamic_payload && ACK_PAYLOAD.1 > 0;
+    settings.ack_len = ACK_PAYLOAD.1 as u8;
     settings.retries = number(option_env!("ESB_RETRIES"), 3) as u8;
     settings.retry_delay = u64::from(number(option_env!("ESB_ARD"), 500));
     settings
@@ -269,7 +270,8 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                 if status.tx_ds {
                     ok += 1;
                     map.set(n);
-                    if esb::take_ack().is_some_and(|ack| ack.first.is_some()) {
+                    // Counted when its first byte is the one ESB_ACKPAY says the receiver sends.
+                    if esb::take_ack().is_some_and(|ack| ack.first == Some(ACK_PAYLOAD.0[0])) {
                         acks_with_payload += 1;
                     }
                 } else {
