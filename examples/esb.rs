@@ -6,11 +6,15 @@
 //!   retries; `rx` receives, acknowledges, and keeps which numbers came (as the bench's
 //!   `nrf24-pi tx --inc` numbers them);
 //! - `ESB_ADDR` (hex, 3 to 5 bytes, on-air order, default `123456785a`), `ESB_CH` (76),
-//!   `ESB_RATE` (`1` or `2`), `ESB_CRC` (`0`, `1`, `2`);
+//!   `ESB_HOP` (a channel to move to right after start), `ESB_RATE` (`1` or `2`), `ESB_CRC`
+//!   (`0`, `1`, `2`); `ESB_PIPES` (hex: the last address byte of pipes 1 to 5), the receiver
+//!   counting what came on each;
 //! - `ESB_SB=1` plain `ShockBurst`; `ESB_AA=0` no acknowledgements; `ESB_LEN=n` static payloads
 //!   of `n` bytes (dynamic otherwise, of `ESB_SIZE` bytes, 8 by default); `ESB_NOACK=1` sends
-//!   without asking acknowledgements; `ESB_ACKPAY=hex` the receiver's acknowledgement payload
-//!   (its first byte replaced by the number of the packet it answers, modulo 256);
+//!   without asking acknowledgements; `ESB_ACKPAY=hex` the receiver's acknowledgement payload,
+//!   one waiting per pipe up to three (its first byte the pipe's number, its second the
+//!   packets heard, modulo 256), or the transmitter's expected one (its length, and the first
+//!   byte it counts);
 //!   `ESB_RETRIES`, `ESB_ARD` (µs); `ESB_GAP` (µs between packets, default 0);
 //! - `ESB_STOP=s`: after `s` seconds, stops the radio and advertises as `nrf24-stop` over
 //!   Bluetooth, to show the controller given back.
@@ -92,12 +96,19 @@ const ADDRESS: ([u8; 32], usize) = unhex(match option_env!("ESB_ADDR") {
     Some(text) => text,
     None => "123456785a",
 });
+/// A receiver's pipes 1 to 5: their last address bytes, hex.
+const PIPES: ([u8; 32], usize) = unhex(match option_env!("ESB_PIPES") {
+    Some(text) => text,
+    None => "",
+});
 const ACK_PAYLOAD: ([u8; 32], usize) = unhex(match option_env!("ESB_ACKPAY") {
     Some(text) => text,
     None => "",
 });
 const RECEIVER: bool = matches!(option_env!("ESB_ROLE"), Some(role) if role.as_bytes()[0] == b'r');
 const CHANNEL: u8 = number(option_env!("ESB_CH"), 76) as u8;
+/// A channel to move to right after start (`set_channel`), 0: none.
+const HOP: u8 = number(option_env!("ESB_HOP"), 0) as u8;
 const LEN: u32 = number(option_env!("ESB_LEN"), 0);
 const SIZE: usize = if LEN != 0 {
     LEN as usize
@@ -111,8 +122,9 @@ const COUNT: u32 = number(option_env!("ESB_COUNT"), 1000);
 /// Numbers the bitmaps cover.
 const SPAN: usize = 4096;
 
-fn settings(channels: &[u8]) -> Settings<'_> {
-    let mut settings = Settings::new(&ADDRESS.0[..ADDRESS.1], channels);
+fn settings() -> Settings<'static> {
+    let mut settings = Settings::new(&ADDRESS.0[..ADDRESS.1], CHANNEL);
+    settings.pipes = &PIPES.0[..PIPES.1];
     settings.rate = if number(option_env!("ESB_RATE"), 1) == 2 {
         Rate::Mbps2
     } else {
@@ -210,8 +222,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let mut usb = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
     Timer::after(Duration::from_millis(1500)).await;
 
-    let channels = [CHANNEL];
-    let settings = settings(&channels);
+    let settings = settings();
     let mut ble = BleConnector::new(peripherals.BT, esp_radio::ble::Config::default())
         .expect("the Bluetooth controller");
     let role = if RECEIVER {
@@ -223,7 +234,8 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     #[expect(unsafe_code, reason = "start's contract, kept above")]
     let started = unsafe { esb::start(&mut ble, &settings, role) };
     let mut line = heapless::String::<256>::new();
-    let _ = write!(line, "start {started:?} rx={RECEIVER}\r\n");
+    let hopped = (HOP != 0).then(|| esb::set_channel(HOP));
+    let _ = write!(line, "start {started:?} rx={RECEIVER} hop={hopped:?}\r\n");
     print(&mut usb, &line).await;
 
     let mut map = Bitmap([0; SPAN / 8]);
@@ -233,6 +245,8 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let mut acks_with_payload = 0_u32;
     // Receiver: packets received, repeats among them, the last time one came.
     let (mut heard, mut repeats, mut last) = (0_u32, 0_u32, None::<Instant>);
+    let mut per_pipe = [0_u32; 6];
+    let mut waiting = [false; 3];
     let mut done = false;
     let mut restarted = false;
     let begin = Instant::now();
@@ -242,6 +256,13 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         if RECEIVER {
             while let Some(received) = esb::receive() {
                 heard += 1;
+                if let Some(count) = per_pipe.get_mut(usize::from(received.pipe)) {
+                    *count += 1;
+                }
+                // A new packet on a pipe: its acknowledgement payload went out and left.
+                if let Some(slot) = waiting.get_mut(usize::from(received.pipe)) {
+                    *slot = false;
+                }
                 last = Some(Instant::now());
                 if let [a, b, c, d, ..] = *received.payload()
                     && map.set(u32::from_be_bytes([a, b, c, d]))
@@ -249,10 +270,15 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                     repeats += 1;
                 }
             }
-            if ACK_PAYLOAD.1 > 0 && esb::status().tx_empty {
-                let mut payload = ACK_PAYLOAD.0;
-                payload[0] = heard as u8;
-                let _ = esb::ack_payload(&payload[..ACK_PAYLOAD.1]);
+            // One acknowledgement payload waiting per pipe (three at most, the FIFO's depth),
+            // its first byte the pipe's number, its second the packets heard.
+            for (pipe, waits) in waiting.iter_mut().enumerate().take(PIPES.1 + 1) {
+                if ACK_PAYLOAD.1 > 0 && !*waits {
+                    let mut payload = ACK_PAYLOAD.0;
+                    payload[0] = pipe as u8;
+                    payload[1] = heard as u8;
+                    *waits = esb::ack_payload(pipe as u8, &payload[..ACK_PAYLOAD.1]).is_ok();
+                }
             }
             esb::clear(Status {
                 rx_dr: true,
@@ -316,7 +342,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             report = Instant::now();
             line.clear();
             if RECEIVER {
-                let _ = write!(line, "rx heard={heard} repeats={repeats}\r\n");
+                let _ = write!(
+                    line,
+                    "rx heard={heard} repeats={repeats} pipes={per_pipe:?}\r\n"
+                );
             } else {
                 let _ = write!(
                     line,

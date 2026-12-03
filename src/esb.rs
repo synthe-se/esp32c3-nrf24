@@ -10,22 +10,27 @@
 //! | `CONFIG.PRIM_RX`               | [`Role`], [`set_role`]                     |
 //! | `EN_CRC`, `CRCO`               | [`Settings::crc`]                          |
 //! | `EN_AA`                        | [`Settings::auto_ack`]                     |
-//! | `SETUP_AW`, `TX_ADDR`, `RX_ADDR_P0` | [`Settings::address`] (one address)   |
+//! | `SETUP_AW`, `TX_ADDR`, `RX_ADDR_P0` | [`Settings::address`]               |
+//! | `EN_RXADDR`, `RX_ADDR_P1` to `P5` | [`Settings::pipes`] (sharing the address's other bytes) |
 //! | `SETUP_RETR` (`ARD`, `ARC`)    | [`Settings::retry_delay`], [`Settings::retries`] |
-//! | `RF_CH`                        | [`Settings::channels`], [`set_channel`]    |
+//! | `RF_CH`                        | [`Settings::channel`], [`set_channel`]     |
 //! | `RF_SETUP.RF_DR`               | [`Settings::rate`] (1 and 2 Mbit/s)        |
 //! | `RX_PW_P0`                     | [`Settings::payload_len`]                  |
 //! | `FEATURE.EN_DPL`, `EN_ACK_PAY` | [`Settings::dynamic_payload`], [`Settings::ack_payloads`] |
 //! | `W_TX_PAYLOAD`, `W_TX_PAYLOAD_NOACK` | [`send`], [`send_no_ack`]            |
 //! | `W_ACK_PAYLOAD`                | [`ack_payload`]                            |
-//! | `R_RX_PAYLOAD`                 | [`receive`]                                |
+//! | `R_RX_PAYLOAD`, `STATUS.RX_P_NO` | [`receive`], [`Received::pipe`]          |
 //! | `STATUS` (`RX_DR`, `TX_DS`, `MAX_RT`) | [`status`], [`clear`]               |
 //! | `OBSERVE_TX`                   | [`observe`]                                |
 //! | `FLUSH_TX`, `FLUSH_RX`         | [`flush_tx`], [`flush_rx`]                 |
 //!
 //! What differs, from the Bluetooth radio's own limits (the README's « Limits »):
 //!
-//! - one address, one pipe;
+//! - pipes 1 to 5 share the address's bytes but its last ([`Settings::pipes`]): pipe 1 too,
+//!   unlike an nRF24's `RX_ADDR_P1`, since the radio listens on one sync, taken in the bytes
+//!   every pipe has (a 3-byte address leaves too few: one pipe only). They share the
+//!   settings too (`EN_AA`, `DYNPD`, `RX_PW_Px` the same for all). On the bench, six pipes
+//!   at once, every packet received and acknowledged as with one;
 //! - **a receiver acknowledges the transmitter's first repeat, not its first frame.** The
 //!   radio cannot turn round in the nRF24's 130 µs; it catches a retransmission instead, bit
 //!   for bit the same, and answers it on time ([`crate::air::answer`]). The radio stops
@@ -100,9 +105,15 @@ pub enum Role {
 pub struct Settings<'a> {
     /// The address, 3 to 5 bytes, on-air order (`TX_ADDR` and `RX_ADDR_P0` read backwards).
     pub address: &'a [u8],
-    /// The channels (MHz above 2400, 0 to 125) [`set_channel`] may move to, the first at start:
-    /// 1 to [`crate::MAX_CHANNELS`].
-    pub channels: &'a [u8],
+    /// A receiver's pipes 1 to 5, up to five (`EN_RXADDR`): each one's last address byte on
+    /// air, its least significant (`RX_ADDR_P2` to `P5`'s one byte), its others the
+    /// address's. Unlike an nRF24's `RX_ADDR_P1`, pipe 1 shares them too: the radio listens on
+    /// one sync, the bytes all pipes have. Every pipe takes the same settings (`EN_AA`,
+    /// `DYNPD`, `RX_PW_Px`). Empty: pipe 0 only.
+    pub pipes: &'a [u8],
+    /// The channel at start (MHz above 2400, 0 to 125). Every channel is calibrated as the
+    /// radio starts: [`set_channel`] moves to any.
+    pub channel: u8,
     /// 1 or 2 Mbit/s.
     pub rate: Rate,
     /// The CRC: one or two bytes, or none (`ShockBurst` only).
@@ -135,10 +146,11 @@ impl Settings<'_> {
     /// acknowledgements and dynamic payloads on, acknowledgement payloads off, 3 retries every
     /// 500 µs (the nRF24's reset `ARD` is 250 µs, shorter than this radio's round).
     #[must_use]
-    pub const fn new<'a>(address: &'a [u8], channels: &'a [u8]) -> Settings<'a> {
+    pub const fn new(address: &[u8], channel: u8) -> Settings<'_> {
         Settings {
             address,
-            channels,
+            pipes: &[],
+            channel,
             rate: Rate::Mbps1,
             crc: Crc::Two,
             enhanced: true,
@@ -168,6 +180,7 @@ impl Settings<'_> {
     fn layout(&self) -> Layout<'_> {
         Layout {
             address: self.address,
+            pipes: self.pipes,
             enhanced: self.enhanced,
             payload_len: (!self.dynamic_payload).then_some(self.payload_len),
             crc: self.crc,
@@ -184,6 +197,9 @@ pub struct Received {
     pub rssi: i8,
     /// When the frame was heard (µs since boot).
     pub at: Micros,
+    /// The pipe it came on (`RX_P_NO`): 0 for [`Settings::address`], `k` for the
+    /// `k`-th of [`Settings::pipes`].
+    pub pipe: u8,
 }
 
 impl Received {
@@ -243,8 +259,8 @@ pub enum Error {
     Full,
     /// Longer than [`MAX_PAYLOAD`], or not the fixed length.
     Length,
-    /// Not with these settings (no acknowledgements, no acknowledgement payloads), or a
-    /// channel not among [`Settings::channels`].
+    /// Not with these settings (no acknowledgements, no acknowledgement payloads, a pipe not
+    /// set), or a channel above 125.
     Unsupported,
 }
 
@@ -295,6 +311,25 @@ impl<T: Copy> Fifo<T> {
     fn is_full(&self) -> bool {
         self.items.iter().all(Option::is_some)
     }
+    /// The oldest item that `wanted` picks.
+    fn find(&self, wanted: impl Fn(&T) -> bool) -> Option<T> {
+        self.items
+            .iter()
+            .flatten()
+            .find(|item| wanted(item))
+            .copied()
+    }
+    /// Takes out the oldest item that `wanted` picks, the others kept in order.
+    fn remove(&mut self, wanted: impl Fn(&T) -> bool) {
+        if let Some(at) = self
+            .items
+            .iter()
+            .position(|item| item.as_ref().is_some_and(&wanted))
+        {
+            self.items[at] = None;
+            self.items[at..].rotate_left(1);
+        }
+    }
     const fn is_empty(&self) -> bool {
         self.items[0].is_none()
     }
@@ -309,6 +344,8 @@ struct Outgoing {
     payload: [u8; MAX_PAYLOAD],
     len: u8,
     no_ack: bool,
+    /// A receiver's: the pipe whose acknowledgements carry it.
+    pipe: u8,
 }
 
 impl Outgoing {
@@ -342,6 +379,8 @@ struct Current {
 struct Fixed {
     address: [u8; ADDRESS_LEN],
     width: usize,
+    pipes: [u8; PIPES],
+    pipe_count: usize,
     rate: Rate,
     crc: Crc,
     enhanced: bool,
@@ -359,19 +398,32 @@ impl Fixed {
     fn address(&self) -> &[u8] {
         &self.address[..self.width]
     }
+    fn pipes(&self) -> &[u8] {
+        &self.pipes[..self.pipe_count]
+    }
+    /// Pipe `pipe`'s address (0: the address).
+    fn pipe_address(&self, pipe: u8) -> Option<[u8; ADDRESS_LEN]> {
+        let mut address = self.address;
+        if pipe > 0 {
+            address[self.width - 1] = *self.pipes().get(usize::from(pipe) - 1)?;
+        }
+        Some(address)
+    }
     fn layout(&self) -> Layout<'_> {
         Layout {
             address: self.address(),
+            pipes: self.pipes(),
             enhanced: self.enhanced,
             payload_len: (!self.dynamic_payload).then_some(self.payload_len),
             crc: self.crc,
         }
     }
-    /// The frame for `payload`, with its packet control field when enhanced.
+    /// The frame for `payload` on pipe `pipe`, with its packet control field when enhanced.
     #[esp_hal::ram]
-    fn frame(&self, payload: &[u8], pid: u8, no_ack: bool) -> Option<Frame> {
+    fn frame(&self, pipe: u8, payload: &[u8], pid: u8, no_ack: bool) -> Option<Frame> {
+        let address = self.pipe_address(pipe)?;
         Frame::build(&Packet {
-            address: self.address(),
+            address: &address[..self.width],
             control: self.enhanced.then_some(Control {
                 pid,
                 no_ack,
@@ -392,6 +444,9 @@ impl Current {
     }
 }
 
+/// A receiver's pipes past pipe 0, as an nRF24's.
+const PIPES: usize = 5;
+
 /// Rounds a frame takes from being written to going out, and its acknowledgement to be read:
 /// past this, a packet's last copy has been answered or never will.
 const PIPELINE: u8 = 3;
@@ -401,10 +456,6 @@ const ACK_ROUNDS: u8 = 2;
 /// Rounds of idle frames before a transmitter with nothing to send stops sending.
 const IDLE_ROUNDS: u8 = 2;
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the nRF24's own state, flag by flag"
-)]
 struct State {
     fixed: Fixed,
     role: Role,
@@ -426,11 +477,11 @@ struct State {
     idle: u8,
     /// The latest reception's time seen.
     stamp: u32,
-    /// Receiver: the last frame's id and CRC (repeats are acknowledged, not kept), whether the
-    /// TX FIFO's head went out in an acknowledgement (it leaves on the next new packet), an
-    /// acknowledgement on air.
-    last: Option<(u8, u16)>,
-    ack_payload_out: bool,
+    /// Receiver: each pipe's last frame's id and CRC (repeats are acknowledged, not kept),
+    /// the pipes whose acknowledgement payload went out (one bit each: it leaves on the
+    /// pipe's next new packet), an acknowledgement on air.
+    last: [Option<(u8, u16)>; PIPES + 1],
+    ack_payload_out: u8,
     acking: bool,
     ack_rounds: u8,
     /// The answer's place in the last packet acknowledged (its id and CRC), if it has one.
@@ -479,7 +530,7 @@ impl State {
         let fixed = self.fixed;
         let wants_ack = fixed.enhanced && fixed.auto_ack && !next.no_ack;
         let pid = self.pid;
-        let Some(frame) = fixed.frame(next.payload(), pid, !wants_ack) else {
+        let Some(frame) = fixed.frame(0, next.payload(), pid, !wants_ack) else {
             // Checked when queued: cannot happen; dropped rather than stalling the FIFO.
             self.tx.pop();
             return;
@@ -671,7 +722,9 @@ impl State {
             return;
         };
 
-        let repeat = self.fixed.enhanced && self.last == Some((decoded.pid, decoded.crc));
+        let pipe = usize::from(decoded.pipe);
+        let repeat = self.fixed.enhanced
+            && self.last.get(pipe).copied().flatten() == Some((decoded.pid, decoded.crc));
         // A repeat of the frame being acknowledged (a listening event read late): the
         // answer is already waiting for the next.
         if repeat && self.acking {
@@ -683,9 +736,10 @@ impl State {
                 return;
             }
             self.keep(&decoded, rssi, now);
-            if self.ack_payload_out {
-                self.tx.pop();
-                self.ack_payload_out = false;
+            let bit = 1 << decoded.pipe;
+            if self.ack_payload_out & bit != 0 {
+                self.tx.remove(|item| item.pipe == decoded.pipe);
+                self.ack_payload_out &= !bit;
             }
         }
         if self.fixed.enhanced && self.fixed.auto_ack && !decoded.no_ack {
@@ -703,10 +757,13 @@ impl State {
             len: u8::try_from(len).unwrap_or(0),
             rssi,
             at: now,
+            pipe: decoded.pipe,
         });
         self.status.rx_dr = true;
-        if self.fixed.enhanced {
-            self.last = Some((decoded.pid, decoded.crc));
+        if self.fixed.enhanced
+            && let Some(last) = self.last.get_mut(usize::from(decoded.pipe))
+        {
+            *last = Some((decoded.pid, decoded.crc));
         }
     }
 
@@ -722,17 +779,20 @@ impl State {
     fn acknowledge(&mut self, heard: &Decoded) {
         let fixed = self.fixed;
         let queued = if fixed.ack_payloads {
-            self.tx.head()
+            self.tx.find(|item| item.pipe == heard.pipe)
         } else {
             None
         };
         let payload = queued.as_ref().map_or(&[][..], Outgoing::payload);
-        let Some(frame) = fixed.frame(payload, heard.pid, false) else {
+        let Some(frame) = fixed.frame(heard.pipe, payload, heard.pid, false) else {
+            return;
+        };
+        let Some(address) = fixed.pipe_address(heard.pipe) else {
             return;
         };
         // The repeat, bit for bit what was heard: where to catch it.
         let Some(repeat) = Frame::build(&Packet {
-            address: fixed.address(),
+            address: &address[..fixed.width],
             control: Some(Control {
                 pid: heard.pid,
                 no_ack: heard.no_ack,
@@ -768,7 +828,7 @@ impl State {
             max_buf: at.max_buf,
         }));
         if queued.is_some() {
-            self.ack_payload_out = true;
+            self.ack_payload_out |= 1 << heard.pipe;
         }
         self.ack_rounds = 0;
         radio::set_window(radio::ACK_WINDOW);
@@ -875,9 +935,13 @@ pub unsafe fn start<H: Read + Write>(
     }
     let mut address = [0_u8; ADDRESS_LEN];
     address[..settings.address.len()].copy_from_slice(settings.address);
+    let mut pipes = [0_u8; PIPES];
+    pipes[..settings.pipes.len()].copy_from_slice(settings.pipes);
     let fixed = Fixed {
         address,
         width: settings.address.len(),
+        pipes,
+        pipe_count: settings.pipes.len(),
         rate: settings.rate,
         crc: settings.crc,
         enhanced: settings.enhanced,
@@ -905,8 +969,8 @@ pub unsafe fn start<H: Read + Write>(
             ack: None,
             idle: 0,
             stamp: 0,
-            last: None,
-            ack_payload_out: false,
+            last: [None; PIPES + 1],
+            ack_payload_out: 0,
             acking: false,
             ack_rounds: 0,
             answer_for: None,
@@ -916,7 +980,7 @@ pub unsafe fn start<H: Read + Write>(
     let started = radio::run(
         ble,
         &Engine {
-            channels: settings.channels,
+            channel: settings.channel,
             rate: settings.rate,
             rx_window: radio::LISTEN_WINDOW,
             sync: listen.word,
@@ -948,7 +1012,7 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> Result<T, Error> {
     })
 }
 
-fn queue(payload: &[u8], no_ack: bool) -> Result<(), Error> {
+fn queue(payload: &[u8], no_ack: bool, pipe: u8) -> Result<(), Error> {
     with(|state| {
         let fixed = state.fixed;
         if payload.len() > MAX_PAYLOAD
@@ -962,6 +1026,7 @@ fn queue(payload: &[u8], no_ack: bool) -> Result<(), Error> {
             payload: bytes,
             len: u8::try_from(payload.len()).map_err(|_| Error::Length)?,
             no_ack,
+            pipe,
         };
         if !state.tx.push(item) {
             return Err(Error::Full);
@@ -978,7 +1043,7 @@ fn queue(payload: &[u8], no_ack: bool) -> Result<(), Error> {
 /// [`Error::Full`] with three waiting, [`Error::Length`] past [`MAX_PAYLOAD`] or, without
 /// dynamic payloads, not [`Settings::payload_len`].
 pub fn send(payload: &[u8]) -> Result<(), Error> {
-    queue(payload, false)
+    queue(payload, false, 0)
 }
 
 /// Queues a packet the receiver must not acknowledge (`W_TX_PAYLOAD_NOACK`).
@@ -987,20 +1052,23 @@ pub fn send(payload: &[u8]) -> Result<(), Error> {
 /// As [`send`]'s, and [`Error::Unsupported`] without Enhanced `ShockBurst`.
 pub fn send_no_ack(payload: &[u8]) -> Result<(), Error> {
     if with(|state| state.fixed.enhanced)? {
-        queue(payload, true)
+        queue(payload, true, 0)
     } else {
         Err(Error::Unsupported)
     }
 }
 
-/// Queues the payload of a receiver's next acknowledgements (`W_ACK_PAYLOAD`): sent with each
-/// repeat of a packet, it leaves the FIFO when a new packet comes.
+/// Queues the payload of a receiver's next acknowledgements on `pipe` (`W_ACK_PAYLOAD`).
+///
+/// Sent with each repeat of a packet on that pipe, it leaves the FIFO when the pipe's next
+/// new packet comes. Pipe 0 is [`Settings::address`], `k` the `k`-th of [`Settings::pipes`].
 ///
 /// # Errors
-/// As [`send`]'s, and [`Error::Unsupported`] without [`Settings::ack_payloads`].
-pub fn ack_payload(payload: &[u8]) -> Result<(), Error> {
-    if with(|state| state.fixed.ack_payloads)? {
-        queue(payload, false)
+/// As [`send`]'s, and [`Error::Unsupported`] without [`Settings::ack_payloads`] or for a pipe
+/// not set.
+pub fn ack_payload(pipe: u8, payload: &[u8]) -> Result<(), Error> {
+    if with(|state| state.fixed.ack_payloads && usize::from(pipe) <= state.fixed.pipe_count)? {
+        queue(payload, false, pipe)
     } else {
         Err(Error::Unsupported)
     }
@@ -1055,7 +1123,7 @@ pub fn flush_tx() {
         state.tx.clear();
         state.current = None;
         state.next_pid();
-        state.ack_payload_out = false;
+        state.ack_payload_out = 0;
     });
 }
 
@@ -1081,17 +1149,18 @@ pub fn set_role(role: Role) -> Result<(), Error> {
             Role::Transmitter => PathDelay::None,
             Role::Receiver => PathDelay::Own,
         });
-        state.ack_payload_out = false;
-        state.last = None;
+        state.ack_payload_out = 0;
+        state.last = [None; PIPES + 1];
         state.listen();
         state.kick(radio::now(), false);
     })
 }
 
-/// Moves to `channel`, one of [`Settings::channels`] (`RF_CH`), and resets the lost count.
+/// Moves to `channel` (`RF_CH`, 0 to 125), and resets the lost count. The synthesiser takes
+/// it at the radio's next event.
 ///
 /// # Errors
-/// [`Error::Unsupported`] for a channel not calibrated at start.
+/// [`Error::Unsupported`] for a channel above 125.
 pub fn set_channel(channel: u8) -> Result<(), Error> {
     with(|state| {
         if radio::set_channel(channel) {

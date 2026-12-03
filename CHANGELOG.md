@@ -15,6 +15,11 @@
     on time (`air::answer`), the radio being unable to turn round in 130 µs;
   - 1 and 2 Mbit/s, CRC of 1 or 2 bytes, static or dynamic payloads, 3- to 5-byte addresses.
   Checked packet by packet against a genuine nRF24L01+.
+- Every channel, 0 to 125, is calibrated as the radio starts (a table of the synthesiser's
+  settings per MHz, ~92 ms): `set_channel` and `Next::channel` move to any, while running.
+- `esb`: pipes 1 to 5 (`Settings::pipes`, `EN_RXADDR`), sharing the address's bytes but
+  its last; `Received::pipe` (`RX_P_NO`); `ack_payload` takes the pipe, as `W_ACK_PAYLOAD`
+  does. `air::Layout::pipes`, `air::Decoded::pipe`.
 - `stop`: ends the radio and gives the controller back to Bluetooth; `start` works again
   after it.
 - `Config::rate`: 2 Mbit/s for the raw loop too.
@@ -24,6 +29,11 @@
   `fold_into_core_crc`, `core_crc_start`, `STATIC_LENGTH_FIELD`.
 
 ### Changed
+
+- `Config::channels` and `Settings::channels` (up to 4 channels, calibrated at start) are now
+  `channel`, the one at start (`RF_CH`); `MAX_CHANNELS` is gone, and `Config` has no lifetime.
+  `Config::new` and `Settings::new` take the channel.
+- `esb::ack_payload` takes the pipe, as `W_ACK_PAYLOAD` does.
 
 - `Config::new`'s receive window is `0x0020` (was `0x8004`): ~1,750 rounds a second instead of
   ~90, an acknowledgement still caught.

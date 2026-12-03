@@ -37,22 +37,19 @@ pub use air::{ADDRESS_LEN, MAX_PAYLOAD, Rate};
 /// Microseconds since boot.
 pub type Micros = u64;
 
-/// How many channels a loop can move between: each is calibrated before the radio starts.
-pub const MAX_CHANNELS: usize = 4;
-
 /// How the radio is set up: made by [`Config::new`], then its fields changed as needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Config<'a> {
+pub struct Config {
     /// The address frames are sent to, on-air order (the nRF24's `TX_ADDR` read backwards).
     pub address: [u8; ADDRESS_LEN],
     /// The address of the frame sent when [`Next::payload`] is `None`: one no receiver has.
     pub idle_address: [u8; ADDRESS_LEN],
     /// The payload's length, fixed for the radio's life: 0 to [`MAX_PAYLOAD`].
     pub payload_len: u8,
-    /// The nRF24 channels (MHz above 2400, 0 to 125) the loop may use, the first one at start:
-    /// 1 to [`MAX_CHANNELS`].
-    pub channels: &'a [u8],
+    /// The nRF24 channel at start (`RF_CH`: MHz above 2400, 0 to 125). Every channel is
+    /// calibrated as the radio starts: [`Next::channel`] moves to any.
+    pub channel: u8,
     /// The sync word listened for at start, first on air first.
     pub sync: [u8; 4],
     /// 1 or 2 Mbit/s, both ways.
@@ -64,16 +61,16 @@ pub struct Config<'a> {
     pub rssi_floor: i8,
 }
 
-impl Config<'_> {
+impl Config {
     /// Defaults around an address: an idle address of `0x55`s, an 8-byte payload, listening for
     /// the first two payload bytes of frames to that same address.
     #[must_use]
-    pub const fn new(address: [u8; ADDRESS_LEN], channels: &[u8]) -> Config<'_> {
-        Config {
+    pub const fn new(address: [u8; ADDRESS_LEN], channel: u8) -> Self {
+        Self {
             address,
             idle_address: [0x55; ADDRESS_LEN],
             payload_len: 8,
-            channels,
+            channel,
             sync: air::sync_for_payload(address),
             rate: Rate::Mbps1,
             rx_window: 0x0020,
@@ -98,7 +95,7 @@ pub struct Next {
     /// The payload it sends (its first [`Config::payload_len`] bytes), or none: the radio then
     /// sends a frame to [`Config::idle_address`].
     pub payload: Option<[u8; MAX_PAYLOAD]>,
-    /// The channel, one of [`Config::channels`]; any other keeps the current one.
+    /// The channel, 0 to 125; any higher keeps the current one.
     pub channel: u8,
     /// What the receiver syncs on, first on air first. A change restarts the radio's event,
     /// which costs ~1.5 ms: keep it steady when you can.
@@ -131,7 +128,7 @@ pub type Step = fn(Option<Capture>, Micros) -> Next;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Fault {
-    /// The configuration is out of bounds (payload length, channels).
+    /// The configuration is out of bounds (payload length, channel).
     Config,
     /// The radio already runs: [`stop`] it first.
     AlreadyStarted,

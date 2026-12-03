@@ -314,8 +314,11 @@ pub struct Sync {
 /// What a receiver expects of a frame: its address, layout and check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout<'a> {
-    /// The address, 3 to 5 bytes, on-air order.
+    /// The address, 3 to 5 bytes, on-air order: pipe 0's.
     pub address: &'a [u8],
+    /// Pipes 1 to 5, up to five: each one's last address byte on air (its least significant,
+    /// the nRF24's `RX_ADDR_P2` to `P5`), the others the address's. Empty: pipe 0 only.
+    pub pipes: &'a [u8],
     /// Enhanced `ShockBurst` (a packet control field) or `ShockBurst`.
     pub enhanced: bool,
     /// The payload's length when fixed: `ShockBurst`'s always, Enhanced `ShockBurst`'s
@@ -339,6 +342,8 @@ pub struct Decoded {
     /// The packet control field's length as sent (`Enhanced ShockBurst`; 0 otherwise): with
     /// static payloads, not the payload's.
     pub length: u8,
+    /// The pipe it came on (`RX_P_NO`): 0 for the address, `k` for the `k`-th of [`Layout::pipes`].
+    pub pipe: u8,
 }
 
 impl Decoded {
@@ -362,10 +367,16 @@ pub const fn pid_at(width: usize) -> usize {
 
 impl Layout<'_> {
     /// Whether an nRF24 could send this: 3 to 5 address bytes, at most [`MAX_PAYLOAD`], a CRC
-    /// for Enhanced `ShockBurst`, a fixed length for `ShockBurst`.
+    /// for Enhanced `ShockBurst`, a fixed length for `ShockBurst`; at most five more pipes, no
+    /// two the same.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         (3..=ADDRESS_LEN).contains(&self.address.len())
+            && self.pipes.len() < 6
+            && self
+                .lasts()
+                .enumerate()
+                .all(|(at, last)| self.lasts().take(at).all(|earlier| earlier != last))
             && self
                 .payload_len
                 .is_none_or(|len| usize::from(len) <= MAX_PAYLOAD)
@@ -394,14 +405,21 @@ impl Layout<'_> {
             + self.crc_bits()
     }
 
-    /// The preamble and the address, the part of every frame a receiver knows.
+    /// The last address byte of each pipe, pipe 0's first.
+    fn lasts(&self) -> impl Iterator<Item = u8> + '_ {
+        self.address.last().into_iter().chain(self.pipes).copied()
+    }
+
+    /// The preamble and the address, the part of every frame a receiver knows: without the
+    /// address's last byte when the pipes differ there.
     #[cfg_attr(feature = "esp32c3", esp_hal::ram)]
     fn prefix(&self) -> Bits {
+        let shared = self.address.len() - usize::from(!self.pipes.is_empty());
         let mut bits = Bits::new();
         if let Some(&first) = self.address.first() {
             bits.push(u32::from(preamble_for(first)), 8);
         }
-        for &byte in self.address {
+        for &byte in self.address.get(..shared).unwrap_or_default() {
             bits.push(u32::from(byte), 8);
         }
         bits
@@ -425,9 +443,10 @@ impl Layout<'_> {
         if !self.is_valid() {
             return None;
         }
-        let known = field_start(self.address.len());
+        let prefix = self.prefix();
+        let known = prefix.len;
         let prefix = Frame {
-            bytes: self.prefix().bytes,
+            bytes: prefix.bytes,
             len: 0,
             bits: u16::try_from(known).ok()?,
         };
@@ -436,16 +455,14 @@ impl Layout<'_> {
         // and a receiver answers no sooner); then the furthest start, the most bits before
         // the sync. On the bench, a sync from the frame's first bit is caught as well as one
         // three bits in.
-        let start = (0..=known - 32).max_by_key(|&start| {
+        let start = (0..=known.checked_sub(32)?).max_by_key(|&start| {
             let (whole, reach) = self.frame_kinds().fold(
                 (0_usize, 0_usize),
-                |(whole, reach), (len, pid, no_ack)| {
+                |(whole, reach), (last, len, pid, no_ack)| {
+                    let head = self.head(last, len, pid, no_ack);
                     (
-                        whole + usize::from(self.read_whole(start, len, pid, no_ack)),
-                        reach.saturating_add(
-                            Self::reach(start, &self.head(len, pid, no_ack), true)
-                                .unwrap_or(usize::MAX),
-                        ),
+                        whole + usize::from(self.read_whole(start, &head, len)),
+                        reach.saturating_add(Self::reach(start, &head, true).unwrap_or(usize::MAX)),
                     )
                 },
             );
@@ -457,33 +474,45 @@ impl Layout<'_> {
         })
     }
 
-    /// Every (payload length, id, no-acknowledgement flag) a frame of this layout can have.
-    fn frame_kinds(&self) -> impl Iterator<Item = (usize, u8, bool)> + '_ {
+    /// Every (pipe's last address byte, payload length, id, no-acknowledgement flag) a frame
+    /// of this layout can have.
+    fn frame_kinds(&self) -> impl Iterator<Item = (u8, usize, u8, bool)> + '_ {
         let lens = self
             .payload_len
             .map_or(0..=MAX_PAYLOAD, |len| usize::from(len)..=usize::from(len));
-        let ids = if self.enhanced { 0..=3 } else { 0..=0 };
-        lens.flat_map(move |len| {
-            ids.clone().flat_map(move |pid| {
-                [false, true]
-                    .into_iter()
-                    .filter(move |&no_ack| self.enhanced || no_ack)
-                    .map(move |no_ack| (len, pid, no_ack))
+        let ids = if self.enhanced { 3 } else { 0 };
+        self.lasts().flat_map(move |last| {
+            lens.clone().flat_map(move |len| {
+                (0..=ids).flat_map(move |pid| {
+                    [false, true]
+                        .into_iter()
+                        .filter(move |&no_ack| self.enhanced || no_ack)
+                        .map(move |no_ack| (last, len, pid, no_ack))
+                })
             })
         })
     }
 
-    /// Whether a core synced from bit `start` reads a whole frame of this kind, its payload
-    /// and CRC bits all zeros (the fewest bytes its header can say).
-    fn read_whole(&self, start: usize, len: usize, pid: u8, no_ack: bool) -> bool {
-        let bits = self.head(len, pid, no_ack);
-        let total = bits.len + 8 * len + self.crc_bits();
-        Self::reach(start, &bits, false).is_some_and(|reach| reach >= total)
+    /// Whether a core synced from bit `start` reads a whole frame that begins with `head`
+    /// ([`Self::head`]) and carries `len` payload bytes, its payload and CRC bits all zeros
+    /// (the fewest bytes its header can say).
+    fn read_whole(&self, start: usize, head: &Bits, len: usize) -> bool {
+        let total = head.len + 8 * len + self.crc_bits();
+        Self::reach(start, head, false).is_some_and(|reach| reach >= total)
     }
 
-    /// A frame's first bits, up to its payload (left zeros): preamble, address, control field.
-    fn head(&self, len: usize, pid: u8, no_ack: bool) -> Bits {
-        let mut bits = self.prefix();
+    /// A frame's first bits, up to its payload (left zeros): preamble, address (its last byte
+    /// `last`, the pipe's), control field.
+    fn head(&self, last: u8, len: usize, pid: u8, no_ack: bool) -> Bits {
+        let mut bits = Bits::new();
+        if let Some(&first) = self.address.first() {
+            bits.push(u32::from(preamble_for(first)), 8);
+        }
+        let width = self.address.len();
+        for &byte in self.address.get(..width - 1).unwrap_or_default() {
+            bits.push(u32::from(byte), 8);
+        }
+        bits.push(u32::from(last), 8);
         if self.enhanced {
             // The length field as sent: with static payloads, the nRF24L01+'s constant.
             let field = if self.payload_len.is_some() {
@@ -550,11 +579,14 @@ impl Layout<'_> {
         bits.append(&prefix.bytes, known);
         bits.append(after, (8 * after.len()).min(8 * MAX_FRAME - known) / 8 * 8);
         let mut reader = Reader { bits: &bits, at: 8 };
-        for &byte in self.address {
+        let width = self.address.len();
+        for &byte in self.address.get(..width - 1)? {
             if reader.read(8)? != u32::from(byte) {
                 return None;
             }
         }
+        let last = reader.read(8)?;
+        let pipe = self.lasts().position(|byte| u32::from(byte) == last)?;
         let (field_len, pid, no_ack) = if self.enhanced {
             let len = reader.read(6)?;
             let pid = reader.read(2)?;
@@ -598,6 +630,7 @@ impl Layout<'_> {
             pid: u8::try_from(pid).ok()?,
             no_ack,
             crc,
+            pipe: u8::try_from(pipe).ok()?,
             length: field_len
                 .and_then(|len| u8::try_from(len).ok())
                 .unwrap_or(0),
@@ -1344,14 +1377,16 @@ mod tests {
         let address = [0x12, 0x34, 0x56, 0x78, 0x5A];
         let layout = |payload_len| Layout {
             address: &address,
+            pipes: &[],
             enhanced: true,
             payload_len,
             crc: Crc::Two,
         };
         let whole = |layout: &Layout<'_>, start: u16| {
-            layout
-                .frame_kinds()
-                .all(|(len, pid, no_ack)| layout.read_whole(usize::from(start), len, pid, no_ack))
+            layout.frame_kinds().all(|(last, len, pid, no_ack)| {
+                let head = layout.head(last, len, pid, no_ack);
+                layout.read_whole(usize::from(start), &head, len)
+            })
         };
         // 4-byte payloads (the length field 0x33): every start up to the address's fourth bit
         // reads them whole. From bit 4 the core reads a length of 53 bytes whatever the id;
@@ -1373,6 +1408,7 @@ mod tests {
         // Three bytes: the sync is the preamble and the address, the only 32 bits known.
         let short = Layout {
             address: &address[..3],
+            pipes: &[],
             ..any
         };
         assert_eq!(
@@ -1419,6 +1455,84 @@ mod tests {
     }
 
     #[test]
+    fn pipes_share_one_sync_and_decode_apart() {
+        let address = [0x12, 0x34, 0x56, 0x78, 0x5A];
+        let pipes = [0x11, 0x22, 0xC3, 0xE7, 0x00];
+        for payload_len in [None, Some(8)] {
+            let layout = Layout {
+                address: &address,
+                pipes: &pipes,
+                enhanced: true,
+                payload_len,
+                crc: Crc::Two,
+            };
+            assert!(layout.is_valid());
+            // The sync within the preamble and the four bytes every pipe has.
+            let sync = layout.listen_sync().unwrap();
+            assert!(usize::from(sync.start) + 32 <= 40, "{sync:?}");
+            for (pipe, last) in core::iter::once(&0x5A).chain(&pipes).enumerate() {
+                let mut on = address;
+                on[4] = *last;
+                let payload = [0xC3, 0x00, 0xFF, 0x12, 0x80, 0x01, 0x02, 0x03];
+                let frame = Frame::build(&Packet {
+                    address: &on,
+                    control: Some(Control {
+                        pid: 2,
+                        no_ack: false,
+                        length: payload_len.map(|_| STATIC_LENGTH_FIELD),
+                    }),
+                    payload: &payload,
+                    crc: Crc::Two,
+                })
+                .unwrap();
+                let decoded = layout
+                    .decode(sync, &kept_after(&frame, usize::from(sync.start)))
+                    .unwrap();
+                assert_eq!(
+                    (usize::from(decoded.pipe), decoded.payload()),
+                    (pipe, &payload[..])
+                );
+            }
+            // Another last byte is no pipe of ours.
+            let frame = Frame::build(&Packet {
+                address: &[0x12, 0x34, 0x56, 0x78, 0x99],
+                control: Some(Control {
+                    pid: 2,
+                    no_ack: false,
+                    length: payload_len.map(|_| STATIC_LENGTH_FIELD),
+                }),
+                payload: &[1; 8],
+                crc: Crc::Two,
+            })
+            .unwrap();
+            assert!(
+                layout
+                    .decode(sync, &kept_after(&frame, usize::from(sync.start)))
+                    .is_none()
+            );
+        }
+        // Twice the same last byte, or six more pipes: no nRF24 has that.
+        let layout = |pipes| Layout {
+            address: &address,
+            pipes,
+            enhanced: true,
+            payload_len: None,
+            crc: Crc::Two,
+        };
+        assert!(!layout(&[0x5A]).is_valid());
+        assert!(!layout(&[1, 2, 3, 4, 5, 6]).is_valid());
+        // Three bytes: the shared part is shorter than a sync.
+        let three = Layout {
+            address: &address[..3],
+            pipes: &[0x11],
+            enhanced: true,
+            payload_len: None,
+            crc: Crc::Two,
+        };
+        assert!(three.listen_sync().is_none());
+    }
+
+    #[test]
     fn decode_reads_back_what_build_sends() {
         let address = [0x12, 0x34, 0x56, 0x78, 0x5A];
         for (enhanced, payload_len, crc) in [
@@ -1430,6 +1544,7 @@ mod tests {
         ] {
             let layout = Layout {
                 address: &address,
+                pipes: &[],
                 enhanced,
                 payload_len,
                 crc,
@@ -1461,6 +1576,7 @@ mod tests {
         let address = [0x12, 0x34, 0x56, 0x78, 0x5A];
         let layout = Layout {
             address: &address,
+            pipes: &[],
             enhanced: true,
             payload_len: None,
             crc: Crc::Two,
@@ -1493,6 +1609,7 @@ mod tests {
         let address = [0x10; 5];
         let layout = Layout {
             address: &address,
+            pipes: &[],
             enhanced: true,
             payload_len: None,
             crc: Crc::Two,

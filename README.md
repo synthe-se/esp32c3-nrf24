@@ -25,7 +25,7 @@ The nRF24 link, register by register (`esb`):
 ```rust
 use esp32c3_nrf24::esb::{self, Role, Settings};
 
-let settings = Settings::new(&[0x12, 0x34, 0x56, 0x78, 0x5A], &[76]);
+let settings = Settings::new(&[0x12, 0x34, 0x56, 0x78, 0x5A], 76);
 // SAFETY: an ESP32-C3, its controller's HCI freshly made, used for nothing else.
 unsafe { esb::start(&mut ble_connector, &settings, Role::Transmitter)? };
 esb::send(b"hello")?;
@@ -44,7 +44,7 @@ fn step(heard: Option<Capture>, now: Micros) -> Next {
     Next::new(Some(payload), 76, sync_for_payload([0xC2; 5]))
 }
 
-let config = Config::new([0xE7; 5], &[76]);
+let config = Config::new([0xE7; 5], 76);
 // SAFETY: an ESP32-C3, its controller's HCI freshly made, used for nothing else.
 unsafe { esp32c3_nrf24::start(&mut ble_connector, &config, step)? };
 ```
@@ -62,13 +62,15 @@ The Bluetooth radio is not an nRF24; `esb`'s documentation lists every differenc
 - Past 8 bytes of payload, a packet the receiver hears only in the transmitter's last retries
   (it started late, say) can leave the next one acknowledged but not received, unless the
   payload's last 16 bytes differ from packet to packet.
-- One address, one pipe. 5-byte addresses hear every frame; with 4 bytes a few kinds of frame
-  are cut, with 3 bytes the payload's first bits decide.
+- Up to six pipes, which differ only in their address's last byte (pipe 1 too, unlike an
+  nRF24's), with the same settings; one pipe with a 3-byte address. 5-byte addresses hear
+  every frame; with 4 bytes a few kinds of frame are cut, with 3 bytes the payload's first
+  bits decide.
 - A transmitter learns an acknowledgement payload's length and first byte only; after a 3-byte
   address whose first two bits differ, it hears no acknowledgement payloads.
 - The radio saturates on strong signals: keep nRF24s at low power or a little away.
 - The raw loop hears two bytes per frame, after a 4-byte sync word you choose, with no CRC.
-- Up to 4 channels, set at start. ESP32-C3 only.
+- ESP32-C3 only.
 - `start` checks the controller and libphy first, and refuses with `UnknownController` or
   `UnknownPhy` rather than crash. Checked: libphy 1235 (`esp-radio` 1.0.0-beta.1). Feature
   `unchecked-phy` lets a newer libphy through, at your own risk.

@@ -43,7 +43,7 @@ use core::ptr::{read_volatile, write_volatile};
 use embedded_io::{Read, Write};
 
 use crate::air::{ADDRESS_LEN, Frame, MAX_FRAME, MAX_PAYLOAD, Rate};
-use crate::{Capture, Config, Fault, MAX_CHANNELS, Micros, Next, Step};
+use crate::{Capture, Config, Fault, Micros, Next, Step};
 
 // ---------------------------------------------------------------- the ROM and libphy
 
@@ -193,9 +193,10 @@ impl<T: Copy> Shared<T> {
     }
 }
 
-/// Settings of the synthesiser for the 21 entries around the test channel, for one channel.
-type Band = [[u32; 3]; 2 * SPAN as usize + 1];
-const NO_BAND: Band = [[0; 3]; 2 * SPAN as usize + 1];
+/// The synthesiser's settings for each MHz a channel's entries can name: 2390 to 2535 MHz
+/// (every channel, and the span around it). The third word of an entry is always 0.
+const FREQ_LOW: u32 = 2400 - SPAN as u32;
+const FREQ_COUNT: usize = MAX_CHANNEL as usize + 2 * SPAN as usize + 1;
 
 /// A frame ready for the core: its bytes bit-swapped, and its length.
 #[derive(Clone, Copy)]
@@ -297,9 +298,11 @@ static TX_DESC: Shared<u16> = Shared::new(0);
 /// The TX test's length, the descriptor's.
 static TEST_LEN: Shared<u8> = Shared::new(0);
 static SYNC: Shared<[u8; 4]> = Shared::new([0; 4]);
-static CHANNELS: Shared<[Option<u8>; MAX_CHANNELS]> = Shared::new([None; MAX_CHANNELS]);
 static CHANNEL: Shared<u8> = Shared::new(0);
-static BANDS: [Shared<Band>; MAX_CHANNELS] = [const { Shared::new(NO_BAND) }; MAX_CHANNELS];
+/// Calibrated as the radio starts ([`calibrate_all`]): libphy's calibration moves the
+/// synthesiser, which the running radio uses.
+static FREQS: [Shared<[u32; 2]>; FREQ_COUNT] = [const { Shared::new([0; 2]) }; FREQ_COUNT];
+
 static EVENT_HS: Shared<u32> = Shared::new(0);
 static EVENT_US: Shared<u64> = Shared::new(0);
 /// Whether the event before the current one listened: what it received can finish after the
@@ -473,27 +476,26 @@ fn calibrate(mhz: u32) -> [u32; 3] {
     }
 }
 
-/// The 21 entries' settings for `channel`: entry 40 on the channel, its neighbours around it.
-fn band(channel: u8) -> Band {
-    let mut band = NO_BAND;
-    for (step, words) in (0_u32..).zip(band.iter_mut()) {
-        *words = calibrate(2400 + u32::from(channel) + step - u32::from(SPAN));
+/// Every MHz of [`FREQS`], calibrated.
+fn calibrate_all() {
+    for (mhz, slot) in (FREQ_LOW..).zip(&FREQS) {
+        let [first, second, _] = calibrate(mhz);
+        slot.set([first, second]);
     }
-    band
 }
 
-fn tune(band: &Band) {
-    for (entry, words) in (TX_ENTRY - SPAN..).zip(band) {
-        let mut words = *words;
+/// The 21 entries around entry 40 on `channel`'s settings: entry 40 on the channel, its
+/// neighbours around it.
+fn tune(channel: u8) {
+    let first = usize::from(channel);
+    for (entry, slot) in
+        (TX_ENTRY - SPAN..).zip(FREQS.iter().skip(first).take(2 * usize::from(SPAN) + 1))
+    {
+        let [one, two] = slot.get();
+        let mut words = [one, two, 0];
         // SAFETY: libphy's writer of one frequency-memory entry (85 of them, 3 words each).
         unsafe { wr_rf_freq_mem(entry, words.as_mut_ptr()) }
     }
-}
-
-/// The band calibrated for `channel`, if it is one of the configured.
-fn band_of(channel: u8) -> Option<&'static Shared<Band>> {
-    let index = CHANNELS.get().iter().position(|&c| c == Some(channel))?;
-    BANDS.get(index)
 }
 
 // ---------------------------------------------------------------- the engine's controls
@@ -638,17 +640,17 @@ pub fn listen_window() -> u16 {
     LISTENING_WINDOW.get()
 }
 
-/// Moves to `channel`, one of those calibrated at start: `false` otherwise. In the
+/// Moves to `channel` (every one calibrated at start): `false` above 125. In the
 /// controller's interrupt, or in a critical section.
 pub fn set_channel(channel: u8) -> bool {
     if channel == CHANNEL.get() {
         return true;
     }
-    let Some(band) = band_of(channel) else {
+    if channel > MAX_CHANNEL {
         return false;
-    };
+    }
     CHANNEL.set(channel);
-    tune(&band.get());
+    tune(channel);
     true
 }
 
@@ -1086,9 +1088,9 @@ fn wait(micros: u64) {
 // ---------------------------------------------------------------- starting
 
 /// What the engine starts with, whoever drives it.
-pub struct Engine<'a> {
-    /// The channels calibrated, the first one at start.
-    pub channels: &'a [u8],
+pub struct Engine {
+    /// The channel at start.
+    pub channel: u8,
     pub rate: Rate,
     pub rx_window: u16,
     pub sync: [u8; 4],
@@ -1101,26 +1103,18 @@ pub struct Engine<'a> {
     pub driver: Driver,
 }
 
-/// The channels checked and calibrated, where the hooks read them.
-fn calibrate_channels(channels: &[u8]) -> Result<(), Fault> {
-    if channels.is_empty()
-        || channels.len() > MAX_CHANNELS
-        || channels.iter().any(|&channel| channel > MAX_CHANNEL)
-    {
+/// Every channel calibrated, `channel` the current.
+fn calibrate_channels(channel: u8) -> Result<(), Fault> {
+    if channel > MAX_CHANNEL {
         return Err(Fault::Config);
     }
-    let mut slots = [None; MAX_CHANNELS];
-    for ((slot, &channel), shared) in slots.iter_mut().zip(channels).zip(&BANDS) {
-        *slot = Some(channel);
-        shared.set(band(channel));
-    }
-    CHANNELS.set(slots);
-    CHANNEL.set(channels[0]);
+    calibrate_all();
+    CHANNEL.set(channel);
     Ok(())
 }
 
 /// Starts the engine: see [`start`]'s contract, which every caller holds.
-pub fn run<H: Read + Write>(ble: &mut H, engine: &Engine<'_>) -> Result<(), Fault> {
+pub fn run<H: Read + Write>(ble: &mut H, engine: &Engine) -> Result<(), Fault> {
     if !matches!(DRIVER.get(), Driver::None) {
         return Err(Fault::AlreadyStarted);
     }
@@ -1131,7 +1125,7 @@ pub fn run<H: Read + Write>(ble: &mut H, engine: &Engine<'_>) -> Result<(), Faul
     RX_TEST.set(false);
     WANT_TX.set(false);
     command(ble, &[0x01, 0x03, 0x0C, 0], 0x0C03)?;
-    calibrate_channels(engine.channels)?;
+    calibrate_channels(engine.channel)?;
     save();
     RATE.set(match engine.rate {
         Rate::Mbps1 => 0,
@@ -1141,9 +1135,7 @@ pub fn run<H: Read + Write>(ble: &mut H, engine: &Engine<'_>) -> Result<(), Faul
     LISTENING_WINDOW.set(engine.rx_window);
     SYNC.set(engine.sync);
     IDLE.set(engine.first);
-    if let Some(band) = band_of(CHANNEL.get()) {
-        tune(&band.get());
-    }
+    tune(CHANNEL.get());
     // Once: hooked twice, a hook would save itself as the function it calls, and recurse.
     if !HOOKED.get() {
         HOOKED.set(true);
@@ -1278,9 +1270,8 @@ pub unsafe fn stop<H: Read + Write>(ble: &mut H) -> Result<(), Fault> {
         );
     }
     // The synthesiser's entries back on their own frequencies.
-    tune(&band(BASE_MHZ_CHANNEL));
+    tune(BASE_MHZ_CHANNEL);
     CHANNEL.set(0);
-    CHANNELS.set([None; MAX_CHANNELS]);
     EVENT_US.set(0);
     LAST_DESC.set([[0; 5]; RX_DESCRIPTORS]);
     crate::esb::reset();
@@ -1312,7 +1303,7 @@ pub unsafe fn stop<H: Read + Write>(ble: &mut H) -> Result<(), Fault> {
 /// libphy is not one this crate knows, or a controller command fails.
 pub unsafe fn start<H: Read + Write>(
     ble: &mut H,
-    config: &Config<'_>,
+    config: &Config,
     step: Step,
 ) -> Result<(), Fault> {
     let payload_len = usize::from(config.payload_len);
@@ -1327,7 +1318,7 @@ pub unsafe fn start<H: Read + Write>(
     run(
         ble,
         &Engine {
-            channels: config.channels,
+            channel: config.channel,
             rate: config.rate,
             rx_window: config.rx_window,
             sync: config.sync,

@@ -79,8 +79,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
     let mut usb = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
 
-    let channels = [CHANNEL];
-    let mut config = Config::new(TO_PEER, &channels);
+    let mut config = Config::new(TO_PEER, CHANNEL);
     config.sync = sync_for_payload(FROM_PEER);
     let mut ble = BleConnector::new(peripherals.BT, esp_radio::ble::Config::default())
         .expect("the Bluetooth controller");
