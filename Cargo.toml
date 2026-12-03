@@ -1,6 +1,6 @@
 [package]
 name = "esp32c3-nrf24"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 # esp-hal's own floor.
 rust-version = "1.95"
@@ -19,7 +19,7 @@ targets = ["riscv32imc-unknown-none-elf"]
 [features]
 default = ["esp32c3"]
 # The radio itself. Without it only the frame encoding (`air`) builds, for the host's tests.
-esp32c3 = ["dep:esp-hal", "dep:embedded-io"]
+esp32c3 = ["dep:esp-hal", "dep:embedded-io", "dep:critical-section"]
 # Lets a libphy not yet checked on a bench through (README, « Limits »): at your own risk.
 unchecked-phy = []
 
@@ -29,6 +29,7 @@ unchecked-phy = []
 # No `unstable` here: esp-hal asks libraries not to turn it on, and nothing below needs it.
 esp-hal = { version = "1.2.3", features = ["esp32c3"], optional = true }
 embedded-io = { version = "0.7", optional = true }
+critical-section = { version = "1.2", optional = true }
 
 # The example's, for the chip only: the host builds none of them for its tests.
 [target.'cfg(target_arch = "riscv32")'.dev-dependencies]
@@ -41,9 +42,15 @@ embassy-executor = "0.10.0"
 embassy-time = "0.5.1"
 embedded-io-async = "0.7.0"
 critical-section = "1.2.0"
+heapless = "0.9"
+embedded-io = "0.7"
 
 [[example]]
 name = "ping"
+required-features = ["esp32c3"]
+
+[[example]]
+name = "esb"
 required-features = ["esp32c3"]
 
 [profile.dev]

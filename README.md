@@ -8,13 +8,31 @@ nRF24L01+-compatible frames on the **ESP32-C3's own Bluetooth radio**. No nRF24 
 wiring. A `no_std` Rust crate on `esp-hal`, with the `esp-radio` of your choice.
 
 The C3's Bluetooth controller runs from ROM through a function table in RAM. Hooking that table
-turns it into a raw 1 Mbit/s transceiver that sends nRF24 frames bit-exact, from 2400 up to
-**2525 MHz**, and hears nRF24 devices answer.
+turns it into a 1 and 2 Mbit/s transceiver for nRF24 frames, bit-exact, from 2400 up to
+**2525 MHz**, and on top of it the nRF24's own link: **ShockBurst and Enhanced ShockBurst**,
+with auto-acknowledgement, retransmissions, packet ids, dynamic payloads and acknowledgement
+payloads, both as transmitter and as receiver.
 
-Verified with a genuine nRF24L01+ and nRF24-based devices: presence, polling, pairing, channel
-switching.
+Verified against a genuine nRF24L01+, both ways, packet by packet: as a transmitter, every
+packet delivered and acknowledged with the nRF24's default retry settings; as a receiver, every
+packet received and acknowledged, none acknowledged but lost while the link runs. Also with nRF24-based devices:
+presence, polling, pairing, channel switching.
 
 ## Use
+
+The nRF24 link, register by register (`esb`):
+
+```rust
+use esp32c3_nrf24::esb::{self, Role, Settings};
+
+let settings = Settings::new(&[0x12, 0x34, 0x56, 0x78, 0x5A], &[76]);
+// SAFETY: an ESP32-C3, its controller's HCI freshly made, used for nothing else.
+unsafe { esb::start(&mut ble_connector, &settings, Role::Transmitter)? };
+esb::send(b"hello")?;
+// ... later: esb::status().tx_ds, esb::clear(..), esb::receive() on a receiver.
+```
+
+Full firmware: `examples/esb.rs`. The raw loop underneath (`start`), for anything nRF24-like:
 
 ```rust
 use esp32c3_nrf24::{Capture, Config, Micros, Next, MAX_PAYLOAD, air::sync_for_payload};
@@ -32,15 +50,24 @@ unsafe { esp32c3_nrf24::start(&mut ble_connector, &config, step)? };
 ```
 
 Full firmware: `examples/ping.rs` (`cargo run --release --example ping`). Your own firmware needs
-the usual esp-hal `build.rs` (`-Tlinkall.x`).
+the usual esp-hal `build.rs` (`-Tlinkall.x`). `stop` gives the controller back to Bluetooth.
 
 ## Limits
 
-- **Sends** fixed-length frames: 5-byte address, 0–32 byte payload, CRC-16, no auto-ack.
-- **Receives two bytes per frame**, the ones after a 4-byte sync word you choose, with no CRC.
-  Believe a value heard twice.
-- **Loops by itself** (send, listen, send): a frame goes out two rounds after you give it.
-- Up to 4 channels, set at start. 1 Mbit/s only. ESP32-C3 only.
+The Bluetooth radio is not an nRF24; `esb`'s documentation lists every difference. The main ones:
+
+- **A receiver acknowledges the transmitter's first retransmission**, 4 to 5 ms after the first
+  frame (it cannot turn round in 130 µs): give the nRF24 transmitter `ARC` 15. The nRF24's
+  defaults (3 retries, 250 µs) are not enough.
+- Past 8 bytes of payload, a packet the receiver hears only in the transmitter's last retries
+  (it started late, say) can leave the next one acknowledged but not received, unless the
+  payload's last 16 bytes differ from packet to packet.
+- One address, one pipe. 5-byte addresses hear every frame; with 4 bytes a few kinds of frame
+  are cut, with 3 bytes the payload's first bits decide.
+- A transmitter learns an acknowledgement payload's length and first byte only.
+- The radio saturates on strong signals: keep nRF24s at low power or a little away.
+- The raw loop hears two bytes per frame, after a 4-byte sync word you choose, with no CRC.
+- Up to 4 channels, set at start. ESP32-C3 only.
 - `start` checks the controller and libphy first, and refuses with `UnknownController` or
   `UnknownPhy` rather than crash. Checked: libphy 1235 (`esp-radio` 1.0.0-beta.1). Feature
   `unchecked-phy` lets a newer libphy through, at your own risk.

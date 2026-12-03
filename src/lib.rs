@@ -2,33 +2,37 @@
 //!
 //! The ESP32-C3's Bluetooth controller is Espressif's, in mask ROM: its link layer is called
 //! through a table of function pointers kept in RAM, and its packet engine is driven by control
-//! structures the CPU can write. Hooking that table (the approach of `ESPwn32`, Cayre, Cauquil and
-//! Francillon, WOOT 2023) turns the controller to the nRF24's format, at 1 Mbit/s, on any
-//! channel from 2400 to 2525 MHz, with no nRF24 module.
+//! structures the CPU can write. Hooking that table (the approach of `ESPwn32`, Cayre, Cauquil
+//! and Francillon, WOOT 2023) turns the controller to the nRF24's formats, at 1 and 2 Mbit/s,
+//! on any channel from 2400 to 2525 MHz, with no nRF24 module.
 //!
-//! What it does, and does not:
+//! Two ways to drive it (feature `esp32c3`, on by default), one at a time, each ended by
+//! [`stop`], which gives the controller back to Bluetooth:
 //!
-//! - **Sends** a fixed-length frame (preamble, 5-byte address, 0 to 32 bytes of payload, CRC-16),
-//!   bit-exact, received by a genuine nRF24L01+ with auto acknowledgement off.
-//! - **Hears two bytes per frame**: the radio keeps, of what it hears, only the two bytes after a
-//!   4-byte sync word of your choice, with no CRC to check them. Choose the sync so those are the
-//!   bytes that matter ([`air::sync_for_payload`] gives the first two payload bytes).
-//! - **Loops by itself**: send, listen a window, send again. At each window's end your [`Step`]
-//!   runs, in the controller's interrupt, and says what the next round sends ([`Next`]). A frame
-//!   written at a window's end goes out two rounds later.
+//! - **[`esb`]**: the nRF24's own link, `ShockBurst` and Enhanced `ShockBurst`. A transmitter
+//!   with a TX FIFO, acknowledgements and retransmissions; a receiver that acknowledges, drops
+//!   repeats, answers with acknowledgement payloads; status, flushes, `OBSERVE_TX`. Each nRF24
+//!   register and command has its counterpart; what the Bluetooth radio cannot do is in the
+//!   module's documentation.
+//! - **[`start`]**: the raw loop. The radio sends, listens a window, sends again; at each
+//!   window's end your [`Step`] runs in the controller's interrupt, gets the two bytes the
+//!   window kept after a sync word of your choice, and says what the next round sends
+//!   ([`Next`]). A frame written at a window's end goes out two rounds later.
 //!
-//! Start it with [`start`] (feature `esp32c3`, on by default).
+//! [`air`] builds and reads the frames, on any target.
 
 #![cfg_attr(not(test), no_std)]
 
 pub mod air;
 #[cfg(feature = "esp32c3")]
+pub mod esb;
+#[cfg(feature = "esp32c3")]
 mod radio;
 
 #[cfg(feature = "esp32c3")]
-pub use radio::start;
+pub use radio::{start, stop};
 
-pub use air::{ADDRESS_LEN, MAX_PAYLOAD};
+pub use air::{ADDRESS_LEN, MAX_PAYLOAD, Rate};
 
 /// Microseconds since boot.
 pub type Micros = u64;
@@ -51,8 +55,10 @@ pub struct Config<'a> {
     pub channels: &'a [u8],
     /// The sync word listened for at start, first on air first.
     pub sync: [u8; 4],
-    /// The core's receive window setting (`RXWINCNTL`). `0x8004` listened ~1.6 ms after each
-    /// frame on the bench; an empty window lasted ~11 ms whatever the setting.
+    /// 1 or 2 Mbit/s, both ways.
+    pub rate: Rate,
+    /// The core's receive window setting (`RXWINCNTL`): bit 15 widens it. On the bench, `0x0020`
+    /// gave ~1,750 rounds a second and still caught an acknowledgement; `0x8004` ~90 rounds.
     pub rx_window: u16,
     /// Weaker than this (dBm), what a window kept is dropped as noise.
     pub rssi_floor: i8,
@@ -69,7 +75,8 @@ impl Config<'_> {
             payload_len: 8,
             channels,
             sync: air::sync_for_payload(address),
-            rx_window: 0x8004,
+            rate: Rate::Mbps1,
+            rx_window: 0x0020,
             rssi_floor: -90,
         }
     }
@@ -84,7 +91,7 @@ pub struct Capture {
     pub rssi: i8,
 }
 
-/// What the next round of the loop does: made by [`Next::new`].
+/// What the next round of the raw loop does: made by [`Next::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Next {
@@ -94,7 +101,7 @@ pub struct Next {
     /// The channel, one of [`Config::channels`]; any other keeps the current one.
     pub channel: u8,
     /// What the receiver syncs on, first on air first. A change restarts the radio's event,
-    /// which costs 2 to 6 ms: keep it steady when you can.
+    /// which costs ~1.5 ms: keep it steady when you can.
     pub sync: [u8; 4],
 }
 
@@ -126,8 +133,10 @@ pub type Step = fn(Option<Capture>, Micros) -> Next;
 pub enum Fault {
     /// The configuration is out of bounds (payload length, channels).
     Config,
-    /// The radio already runs: [`start`] succeeds once per boot.
+    /// The radio already runs: [`stop`] it first.
     AlreadyStarted,
+    /// The radio does not run: nothing to stop.
+    NotStarted,
     /// The link layer's table does not hold the ROM functions this crate hooks: an esp-radio
     /// that patched them. Nothing was changed.
     UnknownController,
@@ -143,6 +152,7 @@ impl core::fmt::Display for Fault {
         match self {
             Self::Config => f.write_str("the configuration is out of bounds"),
             Self::AlreadyStarted => f.write_str("the radio already runs"),
+            Self::NotStarted => f.write_str("the radio does not run"),
             Self::UnknownController => {
                 f.write_str("the link layer's table does not hold the ROM's functions")
             }

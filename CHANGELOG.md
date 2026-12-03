@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+### Added
+
+- `esb`: the nRF24L01+'s own link, ShockBurst and Enhanced ShockBurst, register by register
+  (`Settings`, `start`, `send`, `send_no_ack`, `ack_payload`, `receive`, `take_ack`, `status`,
+  `clear`, `observe`, `flush_tx`, `flush_rx`, `set_role`, `set_channel`):
+  - a transmitter with a 3-deep TX FIFO, auto-acknowledgement, retransmissions (`ARC`,
+    `ARD`), packet ids stepped per payload sent (acknowledged or flushed), `MAX_RT` holding the
+    head until cleared or flushed;
+  - a receiver that acknowledges, drops repeats (same id and CRC), answers with
+    acknowledgement payloads; it catches the transmitter's first retransmission and answers it
+    on time (`air::answer`), the radio being unable to turn round in 130 µs;
+  - 1 and 2 Mbit/s, CRC of 1 or 2 bytes, static or dynamic payloads, 3- to 5-byte addresses.
+  Checked packet by packet against a genuine nRF24L01+.
+- `stop`: ends the radio and gives the controller back to Bluetooth; `start` works again
+  after it.
+- `Config::rate`: 2 Mbit/s for the raw loop too.
+- `Fault::NotStarted`.
+- `air`: `Packet`, `Control`, `Crc`, `Rate`, `Frame::build`, `Frame::end_aligned`, `Layout`
+  (listening sync, decoding), `Decoded`, `answer`, `answer_lead_us`, `ack_sync`, `pid_at`,
+  `STATIC_LENGTH_FIELD`.
+
+### Changed
+
+- `Config::new`'s receive window is `0x0020` (was `0x8004`): ~1,750 rounds a second instead of
+  ~90, an acknowledgement still caught.
+- `air::MAX_FRAME` makes room for the packet control field.
+- With static payloads, frames carry 0x33 in their length field, as a genuine nRF24L01+'s do
+  (seen on the bench, acknowledgements included).
+- Whitening is turned off by the core's own `WHIT_DSB` bit; bits that meant other things on
+  this core are no longer set.
+- A sending event asked to stop is asked again at each window's end: the core drops an abort
+  it cannot take at once, and the event could run on for good.
+
 ## 0.2.0 (2026-12-02)
 
 ### Breaking
